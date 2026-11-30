@@ -4,11 +4,13 @@
 	 * This spoofs the environment for MediaPipe's internal checks before the script is loaded.
 	 */
 	import { AutoProcessor, AutoTokenizer, Gemma4Processor, Qwen3_5ForConditionalGeneration, Gemma4ForConditionalGeneration, TextStreamer, RawImage, read_audio, env, DynamicCache } from '@huggingface/transformers';
+	import { configureTransformersWasm } from '../utils/wasmSupport';
 
 	env.allowLocalModels = false;
     env.useWasmCache = true;    
 	env.useCustomCache = false;
 	env.useBrowserCache = true;
+	configureTransformersWasm(env);
 	
 	if (typeof (self as any).HTMLImageElement === 'undefined') {
 		(self as any).HTMLImageElement = class HTMLImageElement {};

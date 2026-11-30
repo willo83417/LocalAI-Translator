@@ -5,6 +5,7 @@ if (typeof (globalThis as any).SharedArrayBuffer === 'undefined') {
 
 import { AsrEngine, detok } from "@jeffpeng3/nemotron-asr-core";
 import { toTraditionalChinese, isTraditionalChinese } from '../utils/chineseConverter';
+import { isJspiSupported } from '../utils/wasmSupport';
 
 interface WorkerMessage {
     type: 'load' | 'transcribe' | 'unload' | 'cancel';
@@ -60,6 +61,13 @@ class NemotronTranscriber {
             }
 
             post({ type: 'log', payload: `Initializing Nemotron ASR (Profile: ${profile}, Beam: ${beamWidth})...` });
+            const wasmPaths = isJspiSupported()
+                ? {
+                    wasm: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.jspi.wasm',
+                    mjs: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.jspi.mjs',
+                }
+                : 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+
             this.engine = new AsrEngine({
                 progress(label, loaded, total) {
                     const percent = total > 0 ? (loaded / total) * 100 : 0;
@@ -72,7 +80,7 @@ class NemotronTranscriber {
                     post({ type: 'log', payload: `Nemotron EP [${isEncoder ? 'encoder' : 'decoder'}]: ${provider} ${note || ''}` });
                 }
             }, {
-                wasmPaths: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/',
+                wasmPaths: wasmPaths as any,
                 profile: profile,
                 beamWidth: beamWidth,
                 numThreads: 0

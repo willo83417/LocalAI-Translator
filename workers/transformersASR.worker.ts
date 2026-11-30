@@ -1,11 +1,14 @@
 import { pipeline, env, TextStreamer, StoppingCriteria, StoppingCriteriaList } from '@huggingface/transformers';
 import { toTraditionalChinese, isTraditionalChinese } from '../utils/chineseConverter';
+import { configureTransformersWasm } from '../utils/wasmSupport';
 
 // --- Environment Configuration ---
 env.backends.onnx.executionProviders = ['webgpu', 'wasm'];
 env.useBrowserCache = true;
 env.useWasmCache = true;    //new wasm cache setting
 env.cacheDir = 'transformers-cache';
+configureTransformersWasm(env);
+
 
 // --- Worker State & Communication ---
 interface WorkerMessage {

@@ -1,6 +1,9 @@
 // services/downloadManager.ts
 import { openDB, IDBPDatabase } from 'idb';
 import { ModelRegistry } from '@huggingface/transformers';
+import i18n from '../i18n';
+
+const SHADER_F16_ALERTED_KEY = 'shader_f16_unsupported_alerted';
 
 const DB_NAME = 'offline-model-db';
 const CHUNKS_STORE = 'model-chunks';
@@ -94,19 +97,24 @@ class DownloadManager {
      */
     async resolveDtypeForModel(
         modelName: string, 
-        dtype: string | Record<string, string>
+        dtype: string | Record<string, string>,
+        options?: { silent?: boolean }
     ): Promise<string | Record<string, string>> {
         const supportsF16 = await checkShaderF16Support();
         const isQatModel = modelName.toLowerCase().includes('qat');
 
         if (!supportsF16) {
             if (isQatModel) {
-                const warningMsg = `此裝置的 WebGPU 不支援「shader-f16」(半精度浮點運算)。模型「${modelName}」僅支援 f16 量化，無法在此裝置上下載與運行。`;
-                try {
-                    if (typeof window !== 'undefined' && typeof window.alert === 'function') {
-                        window.alert(warningMsg);
-                    }
-                } catch (_) {}
+                const warningMsg = i18n.t('common.shaderF16Unsupported', { modelName });
+                if (!options?.silent) {
+                    try {
+                        const alreadyAlerted = typeof localStorage !== 'undefined' && localStorage.getItem(SHADER_F16_ALERTED_KEY) === '1';
+                        if (!alreadyAlerted && typeof window !== 'undefined' && typeof window.alert === 'function') {
+                            localStorage.setItem(SHADER_F16_ALERTED_KEY, '1');
+                            window.alert(warningMsg);
+                        }
+                    } catch (_) {}
+                }
                 throw new Error(warningMsg);
             }
 
@@ -357,6 +365,8 @@ class DownloadManager {
         
         let downloaded = 0;
         let total = 0;
+        let writable: FileSystemWritableFileStream | null = null;
+        const OPFS_COMMIT_INTERVAL = 8 * 1024 * 1024; // Commit to OPFS every 8MB so page refresh preserves progress
     
         try {
             const root = await this.getOpfsRoot();
@@ -370,22 +380,15 @@ class DownloadManager {
                 total = meta.total;
                 const file = await fileHandle.getFile();
                 downloaded = file.size;
-                 // If file is larger than expected (corrupt), restart download
-                if (downloaded >= total) {
-                    console.warn(`Resuming download for ${modelName}, but existing file is complete or corrupt. Restarting.`);
+                // If file is larger than expected (corrupt), restart download
+                if (downloaded > total) {
+                    console.warn(`Resuming download for ${modelName}, but existing file is larger than expected. Restarting.`);
                     downloaded = 0;
                 }
             }
             
             // If total is still unknown, fetch it
             if (total === 0) {
-                /*
-                const headResponse = await fetch(url, { 
-                    method: 'HEAD',
-                    headers: { 'Authorization': `Bearer ${hfApiKey}` },
-                    signal: controller.signal 
-                });
-                */
                 const headResponse = await fetch(url, { 
                     method: 'HEAD',
                     signal: controller.signal 
@@ -396,35 +399,59 @@ class DownloadManager {
                 downloaded = 0;
             }
             
-            await db.put(META_STORE, { modelName, total, status: 'downloading' });
+            await db.put(META_STORE, { modelName, total, status: 'downloading', downloaded });
             onProgress({ downloaded, total, percent: total > 0 ? (downloaded / total) * 100 : 0, status: 'downloading' });
     
             if (downloaded < total) {
-                /*
+                const fetchHeaders: Record<string, string> = downloaded > 0 ? { 'Range': `bytes=${downloaded}-` } : {};
                 const response = await fetch(url, {
-                    headers: { 'Range': `bytes=${downloaded}-`, 'Authorization': `Bearer ${hfApiKey}` },
-                    signal: controller.signal,
-                });
-                */
-                const response = await fetch(url, {
-                    headers: { 'Range': `bytes=${downloaded}-` },
+                    headers: fetchHeaders,
                     signal: controller.signal,
                 });
     
                 if (!response.ok || !response.body) throw new Error(`Download request failed. Status: ${response.status}`);
-                
-                const writable = await fileHandle.createWritable({ keepExistingData: true });
-                await writable.seek(downloaded);
-    
+
+                // If server ignored Range and returned full 200 OK, restart from byte 0
+                if (downloaded > 0 && response.status === 200) {
+                    downloaded = 0;
+                }
+
+                writable = await fileHandle.createWritable({ keepExistingData: downloaded > 0 });
+                if (downloaded > 0) {
+                    await writable.seek(downloaded);
+                }
+
+                let bytesSinceCommit = 0;
                 const reader = response.body.getReader();
-                while(true) {
+                while (true) {
+                    if (controller.signal.aborted) {
+                        throw new DOMException('Aborted', 'AbortError');
+                    }
                     const { done, value } = await reader.read();
                     if (done) break;
+                    if (controller.signal.aborted) {
+                        throw new DOMException('Aborted', 'AbortError');
+                    }
+
                     await writable.write(value);
                     downloaded += value.length;
+                    bytesSinceCommit += value.length;
                     onProgress({ downloaded, total, percent: (downloaded / total) * 100, status: 'downloading' });
+
+                    if (bytesSinceCommit >= OPFS_COMMIT_INTERVAL && downloaded < total) {
+                        await writable.close();
+                        writable = null;
+                        bytesSinceCommit = 0;
+                        await db.put(META_STORE, { modelName, total, status: 'downloading', downloaded });
+                        if (controller.signal.aborted) {
+                            throw new DOMException('Aborted', 'AbortError');
+                        }
+                        writable = await fileHandle.createWritable({ keepExistingData: true });
+                        await writable.seek(downloaded);
+                    }
                 }
                 await writable.close();
+                writable = null;
             }
             
             const finalFile = await fileHandle.getFile();
@@ -432,11 +459,20 @@ class DownloadManager {
                 throw new Error(`Final file size ${finalFile.size} does not match expected size ${total}`);
             }
             
-            await db.put(META_STORE, { modelName, total, status: 'completed' });
+            await db.put(META_STORE, { modelName, total, status: 'completed', downloaded: total });
             onProgress({ downloaded: total, total, percent: 100, status: 'completed' });
             console.log(`Model ${modelName} downloaded to OPFS successfully.`);
     
         } catch (error) {
+            if (writable) {
+                try {
+                    // Commit bytes already written before abort/error so resume continues from here
+                    await writable.close();
+                } catch (closeErr) {
+                    console.warn(`[DownloadManager] Failed to close OPFS writable for ${modelName}:`, closeErr);
+                }
+                writable = null;
+            }
             this.handleDownloadError(error, modelName, downloaded, total, onProgress);
         } finally {
             this.controllers.delete(modelName);
@@ -527,7 +563,7 @@ class DownloadManager {
     }
     
     private handleDownloadError(error: unknown, modelName: string, downloaded: number, total: number, onProgress: (progress: DownloadProgress) => void) {
-        if (error instanceof DOMException && error.name === 'AbortError') {
+        if ((error as any)?.name === 'AbortError') {
             console.log(`Download for ${modelName} was paused.`);
             this.getDb().then(db => db.put(META_STORE, { modelName, total, status: 'paused', downloaded }));
             onProgress({ downloaded, total, percent: total > 0 ? (downloaded / total) * 100 : 0, status: 'paused' });
@@ -582,7 +618,6 @@ class DownloadManager {
         const controller = this.controllers.get(modelName);
         if (controller) {
             controller.abort();
-            this.controllers.delete(modelName);
         }
     }
 
@@ -643,7 +678,7 @@ class DownloadManager {
 
     async checkTSModelCached(modelName: string, dtype: string | Record<string, string> = 'q4'): Promise<boolean> {
         try {
-            const resolvedDtype = await this.resolveDtypeForModel(modelName, dtype).catch(() => dtype);
+            const resolvedDtype = await this.resolveDtypeForModel(modelName, dtype, { silent: true }).catch(() => dtype);
 
             // 1. 優先使用 Transformers.js 官方 ModelRegistry.is_cached 判定
             const cachedByRegistry = await ModelRegistry.is_cached(modelName, { dtype: resolvedDtype as any }).catch(() => null);
@@ -715,7 +750,13 @@ class DownloadManager {
              downloaded = chunks.reduce((acc, chunk) => acc + chunk.data.byteLength, 0);
         }
     
-        return { downloaded, total, percent: total > 0 ? (downloaded / total) * 100 : 0, status: meta.status, error: meta.error };
+        let status: DownloadStatus = meta.status;
+        if ((status === 'downloading' || status === 'consolidating') && !this.controllers.has(modelName)) {
+            status = 'paused';
+            await db.put(META_STORE, { ...meta, status: 'paused', downloaded });
+        }
+
+        return { downloaded, total, percent: total > 0 ? (downloaded / total) * 100 : 0, status, error: meta.error };
     }
 
     async getModelAsBlob(modelName: string): Promise<Blob | null> {

@@ -6,8 +6,8 @@ if (typeof (globalThis as any).SharedArrayBuffer === 'undefined') {
 }
 
 import * as ocr from 'esearch-ocr';
-import * as ort from 'onnxruntime-web/webgpu';
 import { getFromDB, setInDB } from '../utils/db';
+import { getOrt } from '../utils/wasmSupport';
 
 let ocrInstance: any = null;
 
@@ -153,7 +153,7 @@ self.onmessage = async (e: MessageEvent<any>) => {
                     }
                 }
 
-                const ortInstance: any = (ort as any).default || ort;
+                const ortInstance: any = await getOrt();
                 
                 // Configure ONNX Runtime inside worker
                 ortInstance.env.wasm.numThreads = 0;

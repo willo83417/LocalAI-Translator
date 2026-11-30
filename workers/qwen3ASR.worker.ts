@@ -3,9 +3,11 @@ if (typeof (globalThis as any).SharedArrayBuffer === 'undefined') {
     (globalThis as any).SharedArrayBuffer = ArrayBuffer;
 }
 
-// CRITICAL: Import from 'onnxruntime-web/webgpu' (ort.webgpu.bundle.min.mjs).
-import * as ort from 'onnxruntime-web/webgpu';
+import type * as OrtType from 'onnxruntime-web/webgpu';
 import { toTraditionalChinese, isTraditionalChinese } from '../utils/chineseConverter';
+import { getOrt } from '../utils/wasmSupport';
+
+let ort: typeof OrtType;
 
 const PROMPT_MAP: Record<string, string> = {
     'zh-TW': '請使用(zh-Hant)繁體中文輸出。',
@@ -139,12 +141,12 @@ function f16ToF32(src: ArrayBufferView): Float32Array {
     return out;
 }
 
-function logitsAsF32(t: ort.Tensor): Float32Array {
+function logitsAsF32(t: OrtType.Tensor): Float32Array {
     if (t.type === 'float16') return f16ToF32(t.data as ArrayBufferView);
     return t.data instanceof Float32Array ? t.data : Float32Array.from(t.data as ArrayLike<number>);
 }
 
-function argmaxLogits(t: ort.Tensor): number {
+function argmaxLogits(t: OrtType.Tensor): number {
     const a = logitsAsF32(t);
     let best = 0;
     let bestVal = a[0];
@@ -476,9 +478,9 @@ class Qwen3AsrEngine {
     private embF16: Uint16Array | null = null;
     private embF32: Float32Array | null = null;
 
-    private encoderSession: ort.InferenceSession | null = null;
-    private decoderInitSession: ort.InferenceSession | null = null;
-    private decoderStepSession: ort.InferenceSession | null = null;
+    private encoderSession: OrtType.InferenceSession | null = null;
+    private decoderInitSession: OrtType.InferenceSession | null = null;
+    private decoderStepSession: OrtType.InferenceSession | null = null;
     private encoderMelType: string = 'float32';
     private usingGpuBufferKv: boolean = false;
 
@@ -674,8 +676,10 @@ class Qwen3AsrEngine {
             this.embF32 = emb.dtype === 'float32' ? new Float32Array(embBuf) : null;
 
             // Setup ONNX Runtime Web
+            ort = await getOrt();
             ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
             ort.env.wasm.numThreads = 0;
+			ort.env.wasm.simd = true;
             ort.env.webgpu.powerPreference = 'high-performance';
             ort.env.debug = false;
             ort.env.logLevel = 'fatal';
@@ -926,6 +930,8 @@ class Qwen3AsrEngine {
 
         const shouldConvertToTraditional = isTraditionalChinese(promptLanguage) || isTraditionalChinese(asrLanguage);
 
+        if (!ort) ort = await getOrt();
+
         // 1. Extract Whisper-style log-mel spectrogram
         const mel = logMel(audio, this.filters!);
         const melData = this.encoderMelType === 'float16' ? f32ToF16(mel.data) : mel.data;
@@ -933,7 +939,7 @@ class Qwen3AsrEngine {
         // 2. Run Encoder
         const melTensor = new ort.Tensor(this.encoderMelType as any, melData as any, [1, mel.nMels, mel.T]);
         const encResults = await this.encoderSession!.run({ mel: melTensor });
-        const af = encResults.audio_features as ort.Tensor;
+        const af = encResults.audio_features as OrtType.Tensor;
         const nAudio = af.dims[1];
         const afF32 = af.type === 'float16' ? f16ToF32(af.data as ArrayBufferView) : (af.data as Float32Array);
 
@@ -978,14 +984,14 @@ class Qwen3AsrEngine {
             position_ids: initPosTensor,
         });
 
-        let pastK = initOut.present_keys as ort.Tensor;
-        let pastV = initOut.present_values as ort.Tensor;
+        let pastK = initOut.present_keys as OrtType.Tensor;
+        let pastV = initOut.present_values as OrtType.Tensor;
 
         if (this.abortCurrent && !isWarmup) {
             throw new Error('ABORTED');
         }
 
-        const initLogitsTensor = initOut.logits as ort.Tensor;
+        const initLogitsTensor = initOut.logits as OrtType.Tensor;
         let nextToken = argmaxLogits(initLogitsTensor);
         const generatedIds = [nextToken];
 
@@ -1032,9 +1038,9 @@ class Qwen3AsrEngine {
                 past_values: pastV,
             });
 
-            pastK = stepOut.present_keys as ort.Tensor;
-            pastV = stepOut.present_values as ort.Tensor;
-            const stepLogitsTensor = stepOut.logits as ort.Tensor;
+            pastK = stepOut.present_keys as OrtType.Tensor;
+            pastV = stepOut.present_values as OrtType.Tensor;
+            const stepLogitsTensor = stepOut.logits as OrtType.Tensor;
             nextToken = argmaxLogits(stepLogitsTensor);
             generatedIds.push(nextToken);
             pos++;
