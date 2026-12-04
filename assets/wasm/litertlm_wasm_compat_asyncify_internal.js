@@ -247,7 +247,7 @@ function initRuntime() {
   if (!Module["noFSInit"] && !FS.initialized) FS.init();
   TTY.init();
   // End ATINITS hooks
-  wasmExports["Gb"]();
+  wasmExports["Db"]();
   // Begin ATPOSTCTORS hooks
   FS.ignorePermissions = false;
 }
@@ -449,12 +449,12 @@ var maybeExit = () => {
   }
 };
 
-var callUserCallback = func => {
+var callUserCallback = (func, ...args) => {
   if (ABORT) {
     return;
   }
   try {
-    return func();
+    return func(...args);
   } catch (e) {
     handleException(e);
   } finally {
@@ -466,9 +466,14 @@ function getFullscreenElement() {
   return document.fullscreenElement ?? document.webkitFullscreenElement;
 }
 
-/** @param {number=} timeout */ var safeSetTimeout = (func, timeout) => setTimeout(() => {
-  callUserCallback(func);
-}, timeout);
+/** @param {number=} timeout */ var safeSetTimeout = (func, timeout) => {
+  var id = safeSetTimeout.nextId++;
+  safeSetTimeout.pending.set(id, setTimeout(() => {
+    safeSetTimeout.pending.delete(id);
+    callUserCallback(func);
+  }, timeout));
+  return id;
+};
 
 var warnOnce = text => {
   warnOnce.shown ||= {};
@@ -1183,15 +1188,8 @@ var FS_stdin_getChar = () => {
       var BUFSIZE = 256;
       var buf = Buffer.alloc(BUFSIZE);
       var bytesRead = 0;
-      // For some reason we must suppress a closure warning here, even though
-      // fd definitely exists on process.stdin, and is even the proper way to
-      // get the fd of stdin,
-      // https://github.com/nodejs/help/issues/2136#issuecomment-523649904
-      // This started to happen after moving this logic out of library_tty.js,
-      // so it is related to the surrounding code in some unclear manner.
-      /** @suppress {missingProperties} */ var fd = process.stdin.fd;
       try {
-        bytesRead = fs.readSync(fd, buf, 0, BUFSIZE);
+        bytesRead = fs.readSync(process.stdin.fd, buf, 0, BUFSIZE);
       } catch (e) {
         // Cross-platform differences: on Windows, reading EOF throws an
         // exception, but on other OSes, reading EOF returns 0. Uniformize
@@ -1199,7 +1197,7 @@ var FS_stdin_getChar = () => {
         if (e.toString().includes("EOF")) bytesRead = 0; else throw e;
       }
       if (bytesRead > 0) {
-        result = buf.slice(0, bytesRead).toString("utf-8");
+        result = buf.toString("utf-8", 0, bytesRead);
       }
     } else if (globalThis.window?.prompt) {
       // Browser.
@@ -1529,14 +1527,11 @@ var MEMFS = {
       try {
         new_node = FS.lookupNode(new_dir, new_name);
       } catch (e) {}
-      if (new_node) {
-        if (FS.isDir(old_node.mode)) {
-          // if we're overwriting a directory at new_name, make sure it's empty.
-          for (var i in new_node.contents) {
-            throw new FS.ErrnoError(55);
-          }
+      if (new_node && FS.isDir(old_node.mode)) {
+        // if we're overwriting a directory at new_name, make sure it's empty.
+        for (var i in new_node.contents) {
+          throw new FS.ErrnoError(55);
         }
-        FS.hashRemoveNode(new_node);
       }
       // do the internal rewiring
       delete old_node.parent.contents[old_node.name];
@@ -1775,7 +1770,7 @@ var FS = {
   devices: {},
   streams: [],
   nextInode: 1,
-  nameTable: null,
+  nameTable: [],
   currentPath: "/",
   initialized: false,
   ignorePermissions: true,
@@ -2408,7 +2403,7 @@ var FS = {
     mode |= 16384;
     return FS.mknod(path, mode, 0);
   },
-  mkdirTree(path, mode) {
+  mkdirTree(path, mode = 511) {
     var dirs = path.split("/");
     var d = "";
     for (var dir of dirs) {
@@ -2544,6 +2539,11 @@ var FS = {
     // do the underlying fs rename
     try {
       old_dir.node_ops.rename(old_node, new_dir, new_name);
+      // The replaced node is stale now. Evict it only after the rename
+      // succeeded: backends like NODEFS report node.id as st_ino.
+      if (new_node) {
+        FS.hashRemoveNode(new_node);
+      }
       // update old node (we do this here to avoid each backend
       // needing to)
       old_node.parent = new_dir;
@@ -2620,7 +2620,7 @@ var FS = {
     }
     return link.node_ops.readlink(link);
   },
-  stat(path, dontFollow) {
+  stat(path, dontFollow = false) {
     var lookup = FS.lookupPath(path, {
       follow: !dontFollow
     });
@@ -2640,14 +2640,14 @@ var FS = {
   lstat(path) {
     return FS.stat(path, true);
   },
-  doChmod(stream, node, mode, dontFollow) {
+  doChmod(stream, node, mode, dontFollow = false) {
     FS.doSetAttr(stream, node, {
       mode: (mode & 4095) | (node.mode & ~4095),
       ctime: Date.now(),
       dontFollow
     });
   },
-  chmod(path, mode, dontFollow) {
+  chmod(path, mode, dontFollow = false) {
     var node;
     if (typeof path == "string") {
       var lookup = FS.lookupPath(path, {
@@ -2666,13 +2666,13 @@ var FS = {
     var stream = FS.getStreamChecked(fd);
     FS.doChmod(stream, stream.node, mode, false);
   },
-  doChown(stream, node, dontFollow) {
+  doChown(stream, node, dontFollow = false) {
     FS.doSetAttr(stream, node, {
       timestamp: Date.now(),
       dontFollow
     });
   },
-  chown(path, uid, gid, dontFollow) {
+  chown(path, uid, gid, dontFollow = false) {
     var node;
     if (typeof path == "string") {
       var lookup = FS.lookupPath(path, {
@@ -2729,7 +2729,7 @@ var FS = {
     }
     FS.doTruncate(stream, stream.node, len);
   },
-  utime(path, atime, mtime, dontFollow) {
+  utime(path, atime, mtime, dontFollow = false) {
     var lookup = FS.lookupPath(path, {
       follow: !dontFollow
     });
@@ -2961,8 +2961,8 @@ var FS = {
     return stream.stream_ops.ioctl(stream, cmd, arg);
   },
   readFile(path, opts = {}) {
-    opts.flags = opts.flags ?? 0;
-    opts.encoding = opts.encoding ?? "binary";
+    opts.flags ??= 0;
+    opts.encoding ??= "binary";
     if (opts.encoding !== "utf8" && opts.encoding !== "binary") {
       abort(`Invalid encoding type "${opts.encoding}"`);
     }
@@ -2978,7 +2978,7 @@ var FS = {
     return buf;
   },
   writeFile(path, data, opts = {}) {
-    opts.flags = opts.flags ?? 577;
+    opts.flags ??= 577;
     var stream = FS.open(path, opts.flags, opts.mode);
     data = FS_fileDataToTypedArray(data);
     FS.write(stream, data, 0, data.byteLength, undefined, opts.canOwn);
@@ -3107,7 +3107,7 @@ var FS = {
     var stderr = FS.open("/dev/stderr", 1);
   },
   staticInit() {
-    FS.nameTable = new Array(4096);
+    FS.nameTable.length = 4096;
     FS.mount(MEMFS, {}, "/");
     FS.createDefaultDirectories();
     FS.createDefaultDevices();
@@ -3134,14 +3134,7 @@ var FS = {
       }
     }
   },
-  findObject(path, dontResolveLastLink) {
-    var ret = FS.analyzePath(path, dontResolveLastLink);
-    if (!ret.exists) {
-      return null;
-    }
-    return ret.object;
-  },
-  analyzePath(path, dontResolveLastLink) {
+  analyzePath(path, dontResolveLastLink = false) {
     // operate from within the context of the symlink's target
     try {
       var lookup = FS.lookupPath(path, {
@@ -3478,7 +3471,7 @@ var FS = {
 
 var SYSCALLS = {
   currentUmask: 18,
-  calculateAt(dirfd, path, allowEmpty) {
+  calculateAt(dirfd, path, allowEmpty = false) {
     if (PATH.isAbs(path)) {
       return path;
     }
@@ -3508,15 +3501,17 @@ var SYSCALLS = {
     HEAP64[(((buf) + (24)) >>> 3) >>> 0] = BigInt(stat.size);
     HEAP32[(((buf) + (32)) >>> 2) >>> 0] = 4096;
     HEAP32[(((buf) + (36)) >>> 2) >>> 0] = stat.blocks;
-    var atime = stat.atime.getTime();
-    var mtime = stat.mtime.getTime();
-    var ctime = stat.ctime.getTime();
+    // Prefer `*Ms` properties if available (e.g. from NODEFS / host `fs.Stats`)
+    // for sub-millisecond precision; fall back to Date#getTime for other filesystems.
+    var atime = stat.atimeMs ?? stat.atime.getTime();
+    var mtime = stat.mtimeMs ?? stat.mtime.getTime();
+    var ctime = stat.ctimeMs ?? stat.ctime.getTime();
     HEAP64[(((buf) + (40)) >>> 3) >>> 0] = BigInt(Math.floor(atime / 1e3));
-    HEAPU32[(((buf) + (48)) >>> 2) >>> 0] = (atime % 1e3) * 1e3 * 1e3;
+    HEAPU32[(((buf) + (48)) >>> 2) >>> 0] = Math.floor((atime % 1e3) * 1e6);
     HEAP64[(((buf) + (56)) >>> 3) >>> 0] = BigInt(Math.floor(mtime / 1e3));
-    HEAPU32[(((buf) + (64)) >>> 2) >>> 0] = (mtime % 1e3) * 1e3 * 1e3;
+    HEAPU32[(((buf) + (64)) >>> 2) >>> 0] = Math.floor((mtime % 1e3) * 1e6);
     HEAP64[(((buf) + (72)) >>> 3) >>> 0] = BigInt(Math.floor(ctime / 1e3));
-    HEAPU32[(((buf) + (80)) >>> 2) >>> 0] = (ctime % 1e3) * 1e3 * 1e3;
+    HEAPU32[(((buf) + (80)) >>> 2) >>> 0] = Math.floor((ctime % 1e3) * 1e6);
     HEAP64[(((buf) + (88)) >>> 3) >>> 0] = BigInt(stat.ino);
     return 0;
   },
@@ -3912,7 +3907,7 @@ function ___syscall_mkdirat(dirfd, path, mode) {
     path = SYSCALLS.getStr(path);
     path = SYSCALLS.calculateAt(dirfd, path);
     mode &= ~SYSCALLS.currentUmask;
-    FS.mkdir(path, mode, 0);
+    FS.mkdir(path, mode);
     return 0;
   } catch (e) {
     if (typeof FS == "undefined" || !(e.name === "ErrnoError")) throw e;
@@ -4033,25 +4028,22 @@ function ___syscall_utimensat(dirfd, path, times, flags) {
       atime = now;
       mtime = now;
     } else {
-      var seconds = readI53FromI64(times);
-      var nanoseconds = HEAP32[(((times) + (8)) >>> 2) >>> 0];
-      if (nanoseconds == 1073741823) {
-        atime = now;
-      } else if (nanoseconds == 1073741822) {
-        atime = null;
-      } else {
-        atime = (seconds * 1e3) + (nanoseconds / (1e3 * 1e3));
+      function readTimespec(ptr) {
+        var tv_nsec = HEAP32[(((ptr) + (8)) >>> 2) >>> 0];
+        if (tv_nsec == 1073741823) {
+          return now;
+        }
+        if (tv_nsec == 1073741822) {
+          return null;
+        }
+        var tv_sec = readI53FromI64(ptr);
+        // Round down tv_nsec to the nearest 10 microseconds (10,000 ns) to prevent
+        // floating-point rounding into the next whole second when converting to host/Windows timestamps.
+        tv_nsec = (tv_nsec / 1e4 | 0) * 1e4;
+        return (tv_sec + (tv_nsec / 1e9)) * 1e3;
       }
-      times += 16;
-      seconds = readI53FromI64(times);
-      nanoseconds = HEAP32[(((times) + (8)) >>> 2) >>> 0];
-      if (nanoseconds == 1073741823) {
-        mtime = now;
-      } else if (nanoseconds == 1073741822) {
-        mtime = null;
-      } else {
-        mtime = (seconds * 1e3) + (nanoseconds / (1e3 * 1e3));
-      }
+      atime = readTimespec(times);
+      mtime = readTimespec(times + 16);
     }
     // null here means UTIME_OMIT was passed. If both were set to UTIME_OMIT then
     // we can skip the call completely.
@@ -4134,12 +4126,16 @@ var whenDependentTypesAreResolved = (myTypes, dependentTypes, getTypeConverters)
   }
 };
 
+var stackAlloc = sz => __emscripten_stack_alloc(sz);
+
 var __embind_finalize_value_object = function(structType) {
   structType >>>= 0;
   var reg = structRegistrations[structType];
   delete structRegistrations[structType];
   var rawConstructor = reg.rawConstructor;
   var rawDestructor = reg.rawDestructor;
+  var valueSize = reg.valueSize;
+  var isTrivial = reg.isTrivial;
   var fieldRecords = reg.fields;
   var fieldTypes = fieldRecords.map(field => field.getterReturnType).concat(fieldRecords.map(field => field.setterArgumentType));
   whenDependentTypesAreResolved([ structType ], fieldTypes, fieldTypes => {
@@ -4151,13 +4147,20 @@ var __embind_finalize_value_object = function(structType) {
       const setterArgumentType = fieldTypes[i + fieldRecords.length];
       const setter = field.setter;
       const setterContext = field.setterContext;
-      fields[field.fieldName] = {
-        read: ptr => getterReturnType.fromWireType(getter(getterContext, ptr)),
-        write: (ptr, o) => {
+      var write;
+      if (setterArgumentType.destructorFunction === null && !setterArgumentType.argStackAlloc) {
+        // See the matching element-write logic in _embind_finalize_value_array.
+        write = (ptr, o) => setter(setterContext, ptr, setterArgumentType.toWireType(null, o));
+      } else {
+        write = (ptr, o) => {
           var destructors = [];
           setter(setterContext, ptr, setterArgumentType.toWireType(destructors, o));
           runDestructors(destructors);
-        },
+        };
+      }
+      fields[field.fieldName] = {
+        read: ptr => getterReturnType.fromWireType(getter(getterContext, ptr)),
+        write,
         optional: getterReturnType.optional
       };
     }
@@ -4179,17 +4182,28 @@ var __embind_finalize_value_object = function(structType) {
             throw new TypeError(`Missing field: "${fieldName}"`);
           }
         }
-        var ptr = rawConstructor();
+        var ptr;
+        if (isTrivial && !destructors) {
+          // See the matching branch in _embind_finalize_value_array: the
+          // invoker manages a stack frame, so the temporary lives on the
+          // wasm stack with no allocation and no destructor bookkeeping;
+          // zero-filled to match the heap path's value-initialization.
+          ptr = stackAlloc(valueSize);
+          zeroMemory(ptr, valueSize);
+        } else {
+          ptr = rawConstructor();
+          if (destructors) {
+            destructors.push(rawDestructor, ptr);
+          }
+        }
         for (fieldName in fields) {
           fields[fieldName].write(ptr, o[fieldName]);
-        }
-        if (destructors !== null) {
-          destructors.push(rawDestructor, ptr);
         }
         return ptr;
       },
       readValueFromPointer: readPointer,
-      destructorFunction: rawDestructor
+      destructorFunction: isTrivial ? null : rawDestructor,
+      argStackAlloc: isTrivial
     } ];
   });
 };
@@ -4981,6 +4995,16 @@ function usesDestructorStack(argTypes) {
   return false;
 }
 
+function argsUseStackAlloc(argTypes) {
+  // Skip return value at index 0 - only arguments stack-allocate.
+  for (var i = 1; i < argTypes.length; ++i) {
+    if (argTypes[i] !== null && argTypes[i].argStackAlloc) {
+      return true;
+    }
+  }
+  return false;
+}
+
 var runAndAbortIfError = func => {
   try {
     return func();
@@ -5182,7 +5206,9 @@ var Asyncify = {
       _free(Asyncify.currData);
       Asyncify.currData = null;
       // Call all sleep callbacks now that the sleep-resume is all done.
-      Asyncify.sleepCallbacks.forEach(callUserCallback);
+      for (var cb of Asyncify.sleepCallbacks) {
+        callUserCallback(cb);
+      }
     } else {
       abort(`invalid state: ${Asyncify.state}`);
     }
@@ -5217,6 +5243,13 @@ function craftInvokerFunction(humanName, argTypes, classType, cppInvokerFunc, cp
   // Determine if we need to use a dynamic stack to store the destructors for the function parameters.
   // TODO: Remove this completely once all function invokers are being dynamically generated.
   var needsDestructorStack = usesDestructorStack(argTypes);
+  // Stack-allocating trivial value types get a stackSave/stackRestore
+  // bracket around the call; see createJsInvoker for the async carve-outs.
+  var argsNeedStack = argsUseStackAlloc(argTypes);
+  var useStackFrame = false;
+  if (argsNeedStack && !useStackFrame) {
+    needsDestructorStack = true;
+  }
   var returns = !argTypes[0].isVoid;
   var expectedArgCount = argCount - 2;
   var argsWired = new Array(expectedArgCount);
@@ -5224,18 +5257,35 @@ function craftInvokerFunction(humanName, argTypes, classType, cppInvokerFunc, cp
   var destructors = [];
   var invokerFn = function(...args) {
     destructors.length = 0;
+    var sp;
+    if (useStackFrame) {
+      sp = stackSave();
+    }
     var thisWired;
-    invokerFuncArgs.length = isClassMethodFunc ? 2 : 1;
-    invokerFuncArgs[0] = cppTargetFunc;
-    if (isClassMethodFunc) {
-      thisWired = argTypes[1].toWireType(destructors, this);
-      invokerFuncArgs[1] = thisWired;
+    var rv;
+    // The frame must be released on every completion, including a throwing
+    // argument conversion or callee: a skipped stackRestore permanently
+    // leaks wasm stack.
+    try {
+      invokerFuncArgs.length = isClassMethodFunc ? 2 : 1;
+      invokerFuncArgs[0] = cppTargetFunc;
+      if (isClassMethodFunc) {
+        thisWired = argTypes[1].toWireType(destructors, this);
+        invokerFuncArgs[1] = thisWired;
+      }
+      for (var i = 0; i < expectedArgCount; ++i) {
+        var argType = argTypes[i + 2];
+        // Stack-allocating types take the stack path only under a frame; a
+        // null destructors argument is that contract.
+        argsWired[i] = argType.toWireType(useStackFrame && argType.argStackAlloc ? null : destructors, args[i]);
+        invokerFuncArgs.push(argsWired[i]);
+      }
+      rv = cppInvokerFunc(...invokerFuncArgs);
+    } finally {
+      if (useStackFrame) {
+        stackRestore(sp);
+      }
     }
-    for (var i = 0; i < expectedArgCount; ++i) {
-      argsWired[i] = argTypes[i + 2].toWireType(destructors, args[i]);
-      invokerFuncArgs.push(argsWired[i]);
-    }
-    var rv = cppInvokerFunc(...invokerFuncArgs);
     function onDone(rv) {
       if (needsDestructorStack) {
         runDestructors(destructors);
@@ -6001,17 +6051,20 @@ function __embind_register_std_wstring(rawType, charSize, name) {
   });
 }
 
-function __embind_register_value_object(rawType, name, constructorSignature, rawConstructor, destructorSignature, rawDestructor) {
+function __embind_register_value_object(rawType, name, constructorSignature, rawConstructor, destructorSignature, rawDestructor, valueSize, isTrivial) {
   rawType >>>= 0;
   name >>>= 0;
   constructorSignature >>>= 0;
   rawConstructor >>>= 0;
   destructorSignature >>>= 0;
   rawDestructor >>>= 0;
+  valueSize >>>= 0;
   structRegistrations[rawType] = {
     name: AsciiToString(name),
     rawConstructor: embind__requireFunction(constructorSignature, rawConstructor),
     rawDestructor: embind__requireFunction(destructorSignature, rawDestructor),
+    valueSize,
+    isTrivial: !!isTrivial,
     fields: []
   };
 }
@@ -6180,6 +6233,12 @@ function __emval_invoke(caller, handle, methodName, destructorsRef, args) {
   return emval_methodCallers[caller](handle, methodName, destructorsRef, args);
 }
 
+function __emval_is_number(handle) {
+  handle >>>= 0;
+  handle = Emval.toValue(handle);
+  return typeof handle == "number";
+}
+
 function __emval_is_string(handle) {
   handle >>>= 0;
   handle = Emval.toValue(handle);
@@ -6196,6 +6255,16 @@ function __emval_run_destructors(handle) {
   var destructors = Emval.toValue(handle);
   runDestructors(destructors);
   __emval_decref(handle);
+}
+
+function __emval_set_property(handle, key, value) {
+  handle >>>= 0;
+  key >>>= 0;
+  value >>>= 0;
+  handle = Emval.toValue(handle);
+  key = Emval.toValue(key);
+  value = Emval.toValue(value);
+  handle[key] = value;
 }
 
 function __emval_typeof(handle) {
@@ -6413,7 +6482,7 @@ function _clock_time_get(clk_id, ignored_precision, ptime) {
     return 52;
   }
   // "now" is in ms, and wasi times are in ns.
-  var nsec = Math.round(now * 1e3 * 1e3);
+  var nsec = Math.round(now * 1e6);
   HEAP64[((ptime) >>> 3) >>> 0] = BigInt(nsec);
   return 0;
 }
@@ -6604,12 +6673,15 @@ function _emscripten_resize_heap(requestedSize) {
   return false;
 }
 
-var _emscripten_sleep = function(ms) {
-  let innerFunc = () => new Promise(resolve => setTimeout(resolve, ms));
-  return Asyncify.handleAsync(innerFunc);
-};
-
-_emscripten_sleep.isAsync = true;
+function _emscripten_return_address(level) {
+  var callstack = jsStackTrace().split("\n");
+  if (callstack[0] == "Error") {
+    callstack.shift();
+  }
+  // skip this function and the caller to get caller's return address
+  var caller = callstack[level + 3];
+  return convertFrameToPC(caller);
+}
 
 function _emscripten_stack_unwind_buffer(addr, buffer, count) {
   addr >>>= 0;
@@ -6633,8 +6705,6 @@ function _emscripten_stack_unwind_buffer(addr, buffer, count) {
   }
   return i;
 }
-
-var stackAlloc = sz => __emscripten_stack_alloc(sz);
 
 var stringToUTF8OnStack = str => {
   var size = lengthBytesUTF8(str) + 1;
@@ -7194,7 +7264,7 @@ var WebGPU = {
   StencilOperation: [ , "keep", "zero", "replace", "invert", "increment-clamp", "decrement-clamp", "increment-wrap", "decrement-wrap" ],
   StorageTextureAccess: [ , , "write-only", "read-only", "read-write" ],
   StoreOp: [ , "store", "discard" ],
-  SubgroupMatrixComponentType: [ , "f32", "f16", "u32", "i32", "u8", "i8" ],
+  SubgroupMatrixComponentType: [ , "f32", "f16", "u32", "i32", "u8", "i8", "bf16", "f8_e4m3", "f8_e5m2" ],
   SurfaceGetCurrentTextureStatus: [ , "success-optimal", "success-suboptimal", "timeout", "outdated", "lost", "error" ],
   TextureAspect: [ , "all", "stencil-only", "depth-only" ],
   TextureDimension: [ , "1d", "2d", "3d" ],
@@ -7231,24 +7301,6 @@ function _emwgpuBufferDestroy(bufferPtr) {
   buffer.destroy();
 }
 
-function _emwgpuBufferGetConstMappedRange(bufferPtr, offset, size) {
-  bufferPtr >>>= 0;
-  offset >>>= 0;
-  size >>>= 0;
-  var buffer = WebGPU.getJsObject(bufferPtr);
-  if (size == 4294967295) size = undefined;
-  var mapped;
-  try {
-    mapped = buffer.getMappedRange(offset, size);
-  } catch (ex) {
-    return 0;
-  }
-  var data = _memalign(16, mapped.byteLength);
-  HEAPU8.set(new Uint8Array(mapped), data >>> 0);
-  WebGPU.Internals.bufferOnUnmaps[bufferPtr].push(() => _free(data));
-  return data;
-}
-
 function _emwgpuBufferGetMappedRange(bufferPtr, offset, size) {
   bufferPtr >>>= 0;
   offset >>>= 0;
@@ -7269,33 +7321,6 @@ function _emwgpuBufferGetMappedRange(bufferPtr, offset, size) {
   });
   return data;
 }
-
-var _emwgpuBufferMapAsync = function(bufferPtr, futureId, mode, offset, size) {
-  bufferPtr >>>= 0;
-  futureId = bigintToI53Checked(futureId);
-  mode = bigintToI53Checked(mode);
-  offset >>>= 0;
-  size >>>= 0;
-  var buffer = WebGPU.getJsObject(bufferPtr);
-  WebGPU.Internals.bufferOnUnmaps[bufferPtr] = [];
-  if (size == 4294967295) size = undefined;
-  // mapAsync
-  WebGPU.Internals.futureInsert(futureId, buffer.mapAsync(mode, offset, size).then(() => {
-    // mapAsync fulfilled
-    callUserCallback(() => {
-      _emwgpuOnMapAsyncCompleted(futureId, 1, 0);
-    });
-  }, ex => {
-    // mapAsync rejected
-    callUserCallback(() => {
-      var sp = stackSave();
-      var messagePtr = stringToUTF8OnStack(ex.message);
-      var status = ex.name === "AbortError" ? 4 : ex.name === "OperationError" ? 3 : 0;
-      _emwgpuOnMapAsyncCompleted(futureId, status, messagePtr);
-      delete WebGPU.Internals.bufferOnUnmaps[bufferPtr];
-    });
-  }));
-};
 
 function _emwgpuBufferUnmap(bufferPtr) {
   bufferPtr >>>= 0;
@@ -8132,6 +8157,10 @@ var FS_createLazyFile = (...args) => FS.createLazyFile(...args);
 
 var FS_createDevice = (...args) => FS.createDevice(...args);
 
+safeSetTimeout.pending = new Map;
+
+safeSetTimeout.nextId = 1;
+
 FS.createPreloadedFile = FS_createPreloadedFile;
 
 FS.preloadFile = FS_preloadFile;
@@ -8191,8 +8220,7 @@ Module["WebGPU"] = WebGPU;
 // End JS library exports
 // end include: postlibrary.js
 var ASM_CONSTS = {
-  2410633: () => !!Module["preinitializedWebGPUDevice"],
-  2410684: $0 => {
+  2532551: $0 => {
     const device = WebGPU.getJsObject($0);
     return device.features.has("subgroups");
   }
@@ -8211,37 +8239,59 @@ function custom_emscripten_dbgn(str, len) {
   }
 }
 
-function DefaultErrorReporter(message) {
-  throw new Error(UTF8ToString(message));
+function HasPreinitializedWebGpuDevice() {
+  return !!Module["preinitializedWebGPUDevice"];
 }
 
-function ThrowError(val_handle) {
-  const error = Emval.toValue(val_handle);
-  throw error;
-}
-
-function GetAdapterArchitecture() {
+function PreinitializedWebGpuDeviceHasAdapterInfo() {
   const device = Module["preinitializedWebGPUDevice"];
-  const architecture = device.adapterInfo ? device.adapterInfo.architecture : "Unknown";
-  return stringToNewUTF8(architecture);
+  return !!(device && device.adapterInfo);
 }
 
-function GetAdapterDescription() {
-  const device = Module["preinitializedWebGPUDevice"];
-  const description = device.adapterInfo ? device.adapterInfo.description : "Unknown";
-  return stringToNewUTF8(description);
-}
-
-function GetAdapterDeviceName() {
-  const device = Module["preinitializedWebGPUDevice"];
-  const deviceName = device.adapterInfo ? device.adapterInfo.device : "Unknown";
-  return stringToNewUTF8(deviceName);
-}
-
-function GetAdapterVendor() {
-  const device = Module["preinitializedWebGPUDevice"];
-  const vendor = device.adapterInfo ? device.adapterInfo.vendor : "Unknown";
-  return stringToNewUTF8(vendor);
+function __asyncjs__ReadMappableBufferJs(buffer_handle, map_size, dst, copy_size, error_msg, error_msg_size) {
+  return Asyncify.handleAsync(async () => {
+    let buffer;
+    let mapped = false;
+    try {
+      buffer = WebGPU.getJsObject(buffer_handle);
+      if (!buffer) {
+        throw new Error("WebGPU buffer handle is null or invalid.");
+      }
+      await buffer.mapAsync(GPUMapMode.READ, 0, map_size);
+      mapped = true;
+      HEAPU8.set(new Uint8Array(buffer.getMappedRange(0, map_size), 0, copy_size), dst >>> 0 >>> 0);
+      mapped = false;
+      buffer.unmap();
+      return 0;
+    } catch (e) {
+      if (mapped && buffer) {
+        try {
+          buffer.unmap();
+        } catch (_) {}
+      }
+      try {
+        const errPtr = error_msg >>> 0;
+        if (errPtr && error_msg_size > 0) {
+          let msg = "";
+          if (e && typeof e === "object" && "message" in e && e.message) {
+            msg = e.name ? `${e.name}: ${e.message}` : String(e.message);
+          } else if (e !== null && e !== undefined) {
+            msg = String(e);
+          }
+          const bytes = (new TextEncoder).encode(msg);
+          let len = Math.min(bytes.length, error_msg_size - 1);
+          if (len < bytes.length) {
+            while (len > 0 && (bytes[len] & 192) === 128) {
+              len--;
+            }
+          }
+          HEAPU8.set(bytes.subarray(0, len), errPtr >>> 0);
+          HEAPU8[errPtr + len >>> 0] = 0;
+        }
+      } catch (_) {}
+      return 1;
+    }
+  });
 }
 
 function JsGetDeviceMinSubgroupSize(deviceId) {
@@ -8254,14 +8304,28 @@ function JsGetDeviceMaxSubgroupSize(deviceId) {
   return device.adapterInfo.subgroupMaxSize || device.limits.maxSubgroupSize;
 }
 
-function __asyncjs__ReadBufferDataJs(buffer_handle, data_ptr) {
+function __asyncjs__ReadBufferDataJs(buffer_handle, data_ptr, error_msg, error_msg_size) {
   return Asyncify.handleAsync(async () => {
-    const gpuReadBuffer = WebGPU.getJsObject(buffer_handle);
-    await gpuReadBuffer.mapAsync(GPUMapMode.READ);
-    const arrayBuffer = gpuReadBuffer.getMappedRange();
-    const u8view = new Uint8Array(arrayBuffer);
-    HEAPU8.set(u8view, data_ptr >>> 0 >>> 0);
-    gpuReadBuffer.unmap();
+    try {
+      const gpuReadBuffer = WebGPU.getJsObject(buffer_handle);
+      if (!gpuReadBuffer) {
+        stringToUTF8("WebGPU buffer handle is invalid.", error_msg >>> 0, error_msg_size);
+        return 1;
+      }
+      await gpuReadBuffer.mapAsync(GPUMapMode.READ);
+      try {
+        const arrayBuffer = gpuReadBuffer.getMappedRange();
+        const u8view = new Uint8Array(arrayBuffer);
+        HEAPU8.set(u8view, data_ptr >>> 0 >>> 0);
+      } finally {
+        gpuReadBuffer.unmap();
+      }
+      return 0;
+    } catch (e) {
+      const message = (e && e.message) ? String(e.message) : (e ? String(e) : "");
+      stringToUTF8(message || "Failed to read WebGPU buffer.", error_msg >>> 0, error_msg_size);
+      return 1;
+    }
   });
 }
 
@@ -8274,198 +8338,208 @@ function hardware_concurrency() {
 }
 
 // Imports from the Wasm binary.
-var _malloc, _free, _ma_device__on_notification_unlocked, _ma_malloc_emscripten, _ma_free_emscripten, _ma_device_process_pcm_frames_capture__webaudio, _ma_device_process_pcm_frames_playback__webaudio, _wgpuDeviceAddRef, _emwgpuCreateBindGroup, _emwgpuCreateBindGroupLayout, _emwgpuCreateCommandBuffer, _emwgpuCreateCommandEncoder, _emwgpuCreateComputePassEncoder, _emwgpuCreateComputePipeline, _emwgpuCreateExternalTexture, _emwgpuCreatePipelineLayout, _emwgpuCreateQuerySet, _emwgpuCreateRenderBundle, _emwgpuCreateRenderBundleEncoder, _emwgpuCreateRenderPassEncoder, _emwgpuCreateRenderPipeline, _emwgpuCreateSampler, _emwgpuCreateSurface, _emwgpuCreateTexture, _emwgpuCreateTextureView, _emwgpuCreateAdapter, _emwgpuImportBuffer, _emwgpuCreateDevice, _emwgpuCreateQueue, _emwgpuCreateShaderModule, _emwgpuOnCreateComputePipelineCompleted, _emwgpuOnMapAsyncCompleted, _emwgpuOnWorkDoneCompleted, ___getTypeName, _emscripten_builtin_memalign, _memalign, __emscripten_stack_restore, __emscripten_stack_alloc, _emscripten_stack_get_current, dynCall_vi, dynCall_v, dynCall_vii, dynCall_ii, dynCall_iii, dynCall_iiii, dynCall_viii, dynCall_iiiiii, dynCall_viiiii, dynCall_i, dynCall_fi, dynCall_fii, dynCall_vif, dynCall_viif, dynCall_dii, dynCall_viid, dynCall_iiiiiiii, dynCall_viiiiiii, dynCall_viiiiii, dynCall_viiii, dynCall_iiiii, dynCall_viiif, dynCall_iiiif, dynCall_iiijj, dynCall_iijj, dynCall_viijj, dynCall_jiii, dynCall_viiij, dynCall_jiji, dynCall_vijj, dynCall_ji, dynCall_jij, dynCall_viijii, dynCall_iiiijij, dynCall_jiij, dynCall_jii, dynCall_vij, dynCall_viij, dynCall_iij, dynCall_viiiiiiii, dynCall_iiji, dynCall_iiiiiiiii, dynCall_iiiiiii, dynCall_iiiji, dynCall_ff, dynCall_fff, dynCall_iiiiiiiiiii, dynCall_iiiiiiiiiiii, dynCall_iiiiiiiiiiiii, dynCall_iiiiiiiiiiiiiii, dynCall_viiiiiiiiii, dynCall_viiiiiiiiiii, dynCall_iiiiiiiiii, dynCall_iiif, dynCall_viji, dynCall_iiiijj, dynCall_viiijjj, dynCall_viifii, dynCall_jjj, dynCall_fiii, dynCall_viiiiiiiii, dynCall_viiiffii, dynCall_iiiiiffi, dynCall_viiiiiff, dynCall_viiiiiiiiiiiii, dynCall_viiiiiiiiiiii, dynCall_viiiiiiiiiiiiiiiii, dynCall_iifff, dynCall_iiff, dynCall_iiifiii, dynCall_iiffi, dynCall_iiffii, dynCall_viiiiiiiiiiiiii, dynCall_iif, dynCall_viiiiiiiiiiiiiii, dynCall_viiifiii, dynCall_fiif, dynCall_iiiifi, dynCall_iiiifiii, dynCall_iiifi, dynCall_viiiif, dynCall_viiiifii, dynCall_vifi, dynCall_vidi, dynCall_vijjj, dynCall_vj, dynCall_iidiiiii, dynCall_iiiiij, dynCall_iiiiid, dynCall_iiiiijj, dynCall_iiiiiijj, _asyncify_start_unwind, _asyncify_stop_unwind, _asyncify_start_rewind, _asyncify_stop_rewind, memory, _kVersionStampBuildChangelistStr, _kVersionStampCitcSnapshotStr, _kVersionStampCitcWorkspaceIdStr, _kVersionStampSourceUriStr, _kVersionStampBuildClientStr, _kVersionStampBuildClientMintStatusStr, _kVersionStampBuildCompilerStr, _kVersionStampBuildDateTimePstStr, _kVersionStampBuildDepotPathStr, _kVersionStampBuildIdStr, _kVersionStampBuildInfoStr, _kVersionStampBuildLabelStr, _kVersionStampBuildTargetStr, _kVersionStampBuildTimestampStr, _kVersionStampBuildToolStr, _kVersionStampG3BuildTargetStr, _kVersionStampVerifiableStr, _kVersionStampBuildFdoTypeStr, _kVersionStampBuildBaselineChangelistStr, _kVersionStampBuildLtoTypeStr, _kVersionStampBuildPropellerTypeStr, _kVersionStampBuildPghoTypeStr, _kVersionStampBuildFdoProfileChangelistStr, _kVersionStampBuildMemprofProfileChangelistStr, _kVersionStampBuildUsernameStr, _kVersionStampBuildHostnameStr, _kVersionStampBuildDirectoryStr, _kVersionStampBuildChangelistInt, _kVersionStampCitcSnapshotInt, _kVersionStampBuildClientMintStatusInt, _kVersionStampBuildTimestampInt, _kVersionStampVerifiableInt, _kVersionStampBuildCoverageEnabledInt, _kVersionStampBuildBaselineChangelistInt, _kVersionStampPrecookedTimestampStr, _kVersionStampPrecookedClientInfoStr, __indirect_function_table, _kVersionStampBuildHasHardeningProtobuf, wasmMemory;
+var _malloc, _free, _wgpuDeviceAddRef, _emwgpuCreateBindGroup, _emwgpuCreateBindGroupLayout, _emwgpuCreateCommandBuffer, _emwgpuCreateCommandEncoder, _emwgpuCreateComputePassEncoder, _emwgpuCreateComputePipeline, _emwgpuCreateExternalTexture, _emwgpuCreatePipelineLayout, _emwgpuCreateQuerySet, _emwgpuCreateRenderBundle, _emwgpuCreateRenderBundleEncoder, _emwgpuCreateRenderPassEncoder, _emwgpuCreateRenderPipeline, _emwgpuCreateSampler, _emwgpuCreateSurface, _emwgpuCreateTexture, _emwgpuCreateTextureView, _emwgpuCreateAdapter, _emwgpuImportBuffer, _emwgpuCreateDevice, _emwgpuCreateQueue, _emwgpuCreateShaderModule, _emwgpuOnCreateComputePipelineCompleted, _emwgpuOnWorkDoneCompleted, ___getTypeName, _emscripten_builtin_memalign, _memalign, __emscripten_stack_restore, __emscripten_stack_alloc, _emscripten_stack_get_current, dynCall_vi, dynCall_v, dynCall_ii, dynCall_iii, dynCall_vii, dynCall_i, dynCall_viii, dynCall_iiii, dynCall_iiiiii, dynCall_viiiii, dynCall_fi, dynCall_fii, dynCall_vif, dynCall_viif, dynCall_dii, dynCall_viid, dynCall_iiiiiiii, dynCall_viiiiiii, dynCall_viiiiii, dynCall_iiiiiii, dynCall_viiii, dynCall_iiiii, dynCall_viiif, dynCall_iiiif, dynCall_iiijj, dynCall_iijj, dynCall_viijj, dynCall_vijjijji, dynCall_jiii, dynCall_viiij, dynCall_jiji, dynCall_vijj, dynCall_ji, dynCall_jij, dynCall_viijii, dynCall_iiiijij, dynCall_jiij, dynCall_jii, dynCall_vij, dynCall_viij, dynCall_iij, dynCall_viiiiiiii, dynCall_iiji, dynCall_iiiji, dynCall_iiiiiiiii, dynCall_ffi, dynCall_fffi, dynCall_iiiiiiiiiii, dynCall_iiiiiiiiiiii, dynCall_iiiiiiiiiiiii, dynCall_iiiiiiiiiiiiiiii, dynCall_viiiiiiiiii, dynCall_viiiiiiiiiii, dynCall_iiiiiiiiii, dynCall_iiif, dynCall_viji, dynCall_viiifiii, dynCall_fiif, dynCall_iiiifi, dynCall_iiiifiii, dynCall_iiifi, dynCall_viiiif, dynCall_viiiifii, dynCall_iiiijj, dynCall_viiijjj, dynCall_fff, dynCall_viifii, dynCall_ff, dynCall_jjj, dynCall_fiii, dynCall_viiiiiiiiiifi, dynCall_viiiiiiiii, dynCall_viiiffii, dynCall_iiiiiffi, dynCall_viiiiiff, dynCall_viiiiiiiiiiiii, dynCall_viiiiiiiiiiii, dynCall_viiiiiiiiiiiiiiiii, dynCall_iifff, dynCall_iiifiii, dynCall_iiff, dynCall_iiffi, dynCall_iiffii, dynCall_viiiiiiiiiiiiii, dynCall_iif, dynCall_viiiiiiiiiiiiiii, dynCall_vifi, dynCall_vidi, dynCall_vijjj, dynCall_vj, dynCall_iidiiiii, dynCall_iiiiij, dynCall_iiiiid, dynCall_iiiiijj, dynCall_iiiiiijj, _asyncify_start_unwind, _asyncify_stop_unwind, _asyncify_start_rewind, _asyncify_stop_rewind, memory, _kVersionStampBuildChangelistStr, _kVersionStampCitcSnapshotStr, _kVersionStampCitcWorkspaceIdStr, _kVersionStampSourceUriStr, _kVersionStampBuildClientStr, _kVersionStampBuildClientMintStatusStr, _kVersionStampBuildCompilerStr, _kVersionStampBuildDateTimePstStr, _kVersionStampBuildDepotPathStr, _kVersionStampBuildIdStr, _kVersionStampBuildInfoStr, _kVersionStampBuildLabelStr, _kVersionStampBuildTargetStr, _kVersionStampBuildTimestampStr, _kVersionStampBuildToolStr, _kVersionStampG3BuildTargetStr, _kVersionStampVerifiableStr, _kVersionStampBuildFdoTypeStr, _kVersionStampBuildBaselineChangelistStr, _kVersionStampBuildLtoTypeStr, _kVersionStampBuildPropellerTypeStr, _kVersionStampBuildPghoTypeStr, _kVersionStampBuildFdoProfileChangelistStr, _kVersionStampBuildMemprofProfileChangelistStr, _kVersionStampBuildUsernameStr, _kVersionStampBuildHostnameStr, _kVersionStampBuildDirectoryStr, _kVersionStampBuildChangelistInt, _kVersionStampCitcSnapshotInt, _kVersionStampBuildClientMintStatusInt, _kVersionStampBuildTimestampInt, _kVersionStampVerifiableInt, _kVersionStampBuildCoverageEnabledInt, _kVersionStampBuildBaselineChangelistInt, _kVersionStampPrecookedTimestampStr, _kVersionStampPrecookedClientInfoStr, __indirect_function_table, _kVersionStampBuildHasHardeningAbsl, _kVersionStampBuildHasHardeningCfi, _kVersionStampBuildHasHardeningCfiRecover, _kVersionStampBuildHasHardeningLibcxx, _kVersionStampBuildHasHardeningLibcxxBoundedIterators, _kVersionStampBuildHasHardeningPie, _kVersionStampBuildHasHardeningSafeStack, _kVersionStampBuildHasHardeningSanitizeArrayBounds, _kVersionStampBuildHasHardeningStackAutoInit, _kVersionStampBuildHasHardeningStackProtectors, _kVersionStampBuildHasHardeningUcl, _kVersionStampBuildHasHardeningHeapAutoInit, _kVersionStampBuildHasHardeningProtobuf, _kVersionStampBuildHasHardeningScudoAlloc, _kVersionStampBuildHasHardeningWx, _kVersionStampBuildHasHardeningWxPropagate, wasmMemory;
 
 function assignWasmExports(wasmExports) {
-  _malloc = Module["_malloc"] = wasmExports["pc"];
-  _free = Module["_free"] = wasmExports["qc"];
-  _ma_device__on_notification_unlocked = Module["_ma_device__on_notification_unlocked"] = wasmExports["rc"];
-  _ma_malloc_emscripten = Module["_ma_malloc_emscripten"] = wasmExports["sc"];
-  _ma_free_emscripten = Module["_ma_free_emscripten"] = wasmExports["tc"];
-  _ma_device_process_pcm_frames_capture__webaudio = Module["_ma_device_process_pcm_frames_capture__webaudio"] = wasmExports["uc"];
-  _ma_device_process_pcm_frames_playback__webaudio = Module["_ma_device_process_pcm_frames_playback__webaudio"] = wasmExports["vc"];
-  _wgpuDeviceAddRef = wasmExports["wc"];
-  _emwgpuCreateBindGroup = wasmExports["xc"];
-  _emwgpuCreateBindGroupLayout = wasmExports["yc"];
-  _emwgpuCreateCommandBuffer = wasmExports["zc"];
-  _emwgpuCreateCommandEncoder = wasmExports["Ac"];
-  _emwgpuCreateComputePassEncoder = wasmExports["Bc"];
-  _emwgpuCreateComputePipeline = wasmExports["Cc"];
-  _emwgpuCreateExternalTexture = wasmExports["Dc"];
-  _emwgpuCreatePipelineLayout = wasmExports["Ec"];
-  _emwgpuCreateQuerySet = wasmExports["Fc"];
-  _emwgpuCreateRenderBundle = wasmExports["Gc"];
-  _emwgpuCreateRenderBundleEncoder = wasmExports["Hc"];
-  _emwgpuCreateRenderPassEncoder = wasmExports["Ic"];
-  _emwgpuCreateRenderPipeline = wasmExports["Jc"];
-  _emwgpuCreateSampler = wasmExports["Kc"];
-  _emwgpuCreateSurface = wasmExports["Lc"];
-  _emwgpuCreateTexture = wasmExports["Mc"];
-  _emwgpuCreateTextureView = wasmExports["Nc"];
-  _emwgpuCreateAdapter = wasmExports["Oc"];
-  _emwgpuImportBuffer = wasmExports["Pc"];
-  _emwgpuCreateDevice = wasmExports["Qc"];
-  _emwgpuCreateQueue = wasmExports["Rc"];
-  _emwgpuCreateShaderModule = wasmExports["Sc"];
-  _emwgpuOnCreateComputePipelineCompleted = wasmExports["Tc"];
-  _emwgpuOnMapAsyncCompleted = wasmExports["Uc"];
-  _emwgpuOnWorkDoneCompleted = wasmExports["Vc"];
-  ___getTypeName = wasmExports["Xc"];
-  _emscripten_builtin_memalign = wasmExports["Yc"];
-  _memalign = wasmExports["Zc"];
-  __emscripten_stack_restore = wasmExports["_c"];
-  __emscripten_stack_alloc = wasmExports["$c"];
-  _emscripten_stack_get_current = wasmExports["ad"];
-  dynCall_vi = dynCalls["vi"] = wasmExports["bd"];
-  dynCall_v = dynCalls["v"] = wasmExports["cd"];
-  dynCall_vii = dynCalls["vii"] = wasmExports["dd"];
-  dynCall_ii = dynCalls["ii"] = wasmExports["ed"];
-  dynCall_iii = dynCalls["iii"] = wasmExports["fd"];
-  dynCall_iiii = dynCalls["iiii"] = wasmExports["gd"];
-  dynCall_viii = dynCalls["viii"] = wasmExports["hd"];
-  dynCall_iiiiii = dynCalls["iiiiii"] = wasmExports["id"];
-  dynCall_viiiii = dynCalls["viiiii"] = wasmExports["jd"];
-  dynCall_i = dynCalls["i"] = wasmExports["kd"];
-  dynCall_fi = dynCalls["fi"] = wasmExports["ld"];
-  dynCall_fii = dynCalls["fii"] = wasmExports["md"];
-  dynCall_vif = dynCalls["vif"] = wasmExports["nd"];
-  dynCall_viif = dynCalls["viif"] = wasmExports["od"];
-  dynCall_dii = dynCalls["dii"] = wasmExports["pd"];
-  dynCall_viid = dynCalls["viid"] = wasmExports["qd"];
-  dynCall_iiiiiiii = dynCalls["iiiiiiii"] = wasmExports["rd"];
-  dynCall_viiiiiii = dynCalls["viiiiiii"] = wasmExports["sd"];
-  dynCall_viiiiii = dynCalls["viiiiii"] = wasmExports["td"];
-  dynCall_viiii = dynCalls["viiii"] = wasmExports["ud"];
-  dynCall_iiiii = dynCalls["iiiii"] = wasmExports["vd"];
-  dynCall_viiif = dynCalls["viiif"] = wasmExports["wd"];
-  dynCall_iiiif = dynCalls["iiiif"] = wasmExports["xd"];
-  dynCall_iiijj = dynCalls["iiijj"] = wasmExports["yd"];
-  dynCall_iijj = dynCalls["iijj"] = wasmExports["zd"];
-  dynCall_viijj = dynCalls["viijj"] = wasmExports["Ad"];
-  dynCall_jiii = dynCalls["jiii"] = wasmExports["Bd"];
-  dynCall_viiij = dynCalls["viiij"] = wasmExports["Cd"];
-  dynCall_jiji = dynCalls["jiji"] = wasmExports["Dd"];
-  dynCall_vijj = dynCalls["vijj"] = wasmExports["Ed"];
-  dynCall_ji = dynCalls["ji"] = wasmExports["Fd"];
-  dynCall_jij = dynCalls["jij"] = wasmExports["Gd"];
-  dynCall_viijii = dynCalls["viijii"] = wasmExports["Hd"];
-  dynCall_iiiijij = dynCalls["iiiijij"] = wasmExports["Id"];
-  dynCall_jiij = dynCalls["jiij"] = wasmExports["Jd"];
-  dynCall_jii = dynCalls["jii"] = wasmExports["Kd"];
-  dynCall_vij = dynCalls["vij"] = wasmExports["Ld"];
-  dynCall_viij = dynCalls["viij"] = wasmExports["Md"];
-  dynCall_iij = dynCalls["iij"] = wasmExports["Nd"];
-  dynCall_viiiiiiii = dynCalls["viiiiiiii"] = wasmExports["Od"];
-  dynCall_iiji = dynCalls["iiji"] = wasmExports["Pd"];
-  dynCall_iiiiiiiii = dynCalls["iiiiiiiii"] = wasmExports["Qd"];
-  dynCall_iiiiiii = dynCalls["iiiiiii"] = wasmExports["Rd"];
-  dynCall_iiiji = dynCalls["iiiji"] = wasmExports["Sd"];
-  dynCall_ff = dynCalls["ff"] = wasmExports["Td"];
-  dynCall_fff = dynCalls["fff"] = wasmExports["Ud"];
-  dynCall_iiiiiiiiiii = dynCalls["iiiiiiiiiii"] = wasmExports["Vd"];
-  dynCall_iiiiiiiiiiii = dynCalls["iiiiiiiiiiii"] = wasmExports["Wd"];
-  dynCall_iiiiiiiiiiiii = dynCalls["iiiiiiiiiiiii"] = wasmExports["Xd"];
-  dynCall_iiiiiiiiiiiiiii = dynCalls["iiiiiiiiiiiiiii"] = wasmExports["Yd"];
-  dynCall_viiiiiiiiii = dynCalls["viiiiiiiiii"] = wasmExports["Zd"];
-  dynCall_viiiiiiiiiii = dynCalls["viiiiiiiiiii"] = wasmExports["_d"];
-  dynCall_iiiiiiiiii = dynCalls["iiiiiiiiii"] = wasmExports["$d"];
-  dynCall_iiif = dynCalls["iiif"] = wasmExports["ae"];
-  dynCall_viji = dynCalls["viji"] = wasmExports["be"];
-  dynCall_iiiijj = dynCalls["iiiijj"] = wasmExports["ce"];
-  dynCall_viiijjj = dynCalls["viiijjj"] = wasmExports["de"];
-  dynCall_viifii = dynCalls["viifii"] = wasmExports["ee"];
-  dynCall_jjj = dynCalls["jjj"] = wasmExports["fe"];
-  dynCall_fiii = dynCalls["fiii"] = wasmExports["ge"];
-  dynCall_viiiiiiiii = dynCalls["viiiiiiiii"] = wasmExports["he"];
-  dynCall_viiiffii = dynCalls["viiiffii"] = wasmExports["ie"];
-  dynCall_iiiiiffi = dynCalls["iiiiiffi"] = wasmExports["je"];
-  dynCall_viiiiiff = dynCalls["viiiiiff"] = wasmExports["ke"];
-  dynCall_viiiiiiiiiiiii = dynCalls["viiiiiiiiiiiii"] = wasmExports["le"];
-  dynCall_viiiiiiiiiiii = dynCalls["viiiiiiiiiiii"] = wasmExports["me"];
-  dynCall_viiiiiiiiiiiiiiiii = dynCalls["viiiiiiiiiiiiiiiii"] = wasmExports["ne"];
-  dynCall_iifff = dynCalls["iifff"] = wasmExports["oe"];
-  dynCall_iiff = dynCalls["iiff"] = wasmExports["pe"];
-  dynCall_iiifiii = dynCalls["iiifiii"] = wasmExports["qe"];
-  dynCall_iiffi = dynCalls["iiffi"] = wasmExports["re"];
-  dynCall_iiffii = dynCalls["iiffii"] = wasmExports["se"];
-  dynCall_viiiiiiiiiiiiii = dynCalls["viiiiiiiiiiiiii"] = wasmExports["te"];
-  dynCall_iif = dynCalls["iif"] = wasmExports["ue"];
-  dynCall_viiiiiiiiiiiiiii = dynCalls["viiiiiiiiiiiiiii"] = wasmExports["ve"];
-  dynCall_viiifiii = dynCalls["viiifiii"] = wasmExports["we"];
-  dynCall_fiif = dynCalls["fiif"] = wasmExports["xe"];
-  dynCall_iiiifi = dynCalls["iiiifi"] = wasmExports["ye"];
-  dynCall_iiiifiii = dynCalls["iiiifiii"] = wasmExports["ze"];
-  dynCall_iiifi = dynCalls["iiifi"] = wasmExports["Ae"];
-  dynCall_viiiif = dynCalls["viiiif"] = wasmExports["Be"];
-  dynCall_viiiifii = dynCalls["viiiifii"] = wasmExports["Ce"];
-  dynCall_vifi = dynCalls["vifi"] = wasmExports["De"];
-  dynCall_vidi = dynCalls["vidi"] = wasmExports["Ee"];
-  dynCall_vijjj = dynCalls["vijjj"] = wasmExports["Fe"];
-  dynCall_vj = dynCalls["vj"] = wasmExports["Ge"];
-  dynCall_iidiiiii = dynCalls["iidiiiii"] = wasmExports["He"];
-  dynCall_iiiiij = dynCalls["iiiiij"] = wasmExports["Ie"];
-  dynCall_iiiiid = dynCalls["iiiiid"] = wasmExports["Je"];
-  dynCall_iiiiijj = dynCalls["iiiiijj"] = wasmExports["Ke"];
-  dynCall_iiiiiijj = dynCalls["iiiiiijj"] = wasmExports["Le"];
-  _asyncify_start_unwind = wasmExports["Me"];
-  _asyncify_stop_unwind = wasmExports["Ne"];
-  _asyncify_start_rewind = wasmExports["Oe"];
-  _asyncify_stop_rewind = wasmExports["Pe"];
-  memory = wasmMemory = wasmExports["Fb"];
-  _kVersionStampBuildChangelistStr = Module["_kVersionStampBuildChangelistStr"] = (wasmExports["Hb"].value) >>> 0;
-  _kVersionStampCitcSnapshotStr = Module["_kVersionStampCitcSnapshotStr"] = (wasmExports["Ib"].value) >>> 0;
-  _kVersionStampCitcWorkspaceIdStr = Module["_kVersionStampCitcWorkspaceIdStr"] = (wasmExports["Jb"].value) >>> 0;
-  _kVersionStampSourceUriStr = Module["_kVersionStampSourceUriStr"] = (wasmExports["Kb"].value) >>> 0;
-  _kVersionStampBuildClientStr = Module["_kVersionStampBuildClientStr"] = (wasmExports["Lb"].value) >>> 0;
-  _kVersionStampBuildClientMintStatusStr = Module["_kVersionStampBuildClientMintStatusStr"] = (wasmExports["Mb"].value) >>> 0;
-  _kVersionStampBuildCompilerStr = Module["_kVersionStampBuildCompilerStr"] = (wasmExports["Nb"].value) >>> 0;
-  _kVersionStampBuildDateTimePstStr = Module["_kVersionStampBuildDateTimePstStr"] = (wasmExports["Ob"].value) >>> 0;
-  _kVersionStampBuildDepotPathStr = Module["_kVersionStampBuildDepotPathStr"] = (wasmExports["Pb"].value) >>> 0;
-  _kVersionStampBuildIdStr = Module["_kVersionStampBuildIdStr"] = (wasmExports["Qb"].value) >>> 0;
-  _kVersionStampBuildInfoStr = Module["_kVersionStampBuildInfoStr"] = (wasmExports["Rb"].value) >>> 0;
-  _kVersionStampBuildLabelStr = Module["_kVersionStampBuildLabelStr"] = (wasmExports["Sb"].value) >>> 0;
-  _kVersionStampBuildTargetStr = Module["_kVersionStampBuildTargetStr"] = (wasmExports["Tb"].value) >>> 0;
-  _kVersionStampBuildTimestampStr = Module["_kVersionStampBuildTimestampStr"] = (wasmExports["Ub"].value) >>> 0;
-  _kVersionStampBuildToolStr = Module["_kVersionStampBuildToolStr"] = (wasmExports["Vb"].value) >>> 0;
-  _kVersionStampG3BuildTargetStr = Module["_kVersionStampG3BuildTargetStr"] = (wasmExports["Wb"].value) >>> 0;
-  _kVersionStampVerifiableStr = Module["_kVersionStampVerifiableStr"] = (wasmExports["Xb"].value) >>> 0;
-  _kVersionStampBuildFdoTypeStr = Module["_kVersionStampBuildFdoTypeStr"] = (wasmExports["Yb"].value) >>> 0;
-  _kVersionStampBuildBaselineChangelistStr = Module["_kVersionStampBuildBaselineChangelistStr"] = (wasmExports["Zb"].value) >>> 0;
-  _kVersionStampBuildLtoTypeStr = Module["_kVersionStampBuildLtoTypeStr"] = (wasmExports["_b"].value) >>> 0;
-  _kVersionStampBuildPropellerTypeStr = Module["_kVersionStampBuildPropellerTypeStr"] = (wasmExports["$b"].value) >>> 0;
-  _kVersionStampBuildPghoTypeStr = Module["_kVersionStampBuildPghoTypeStr"] = (wasmExports["ac"].value) >>> 0;
-  _kVersionStampBuildFdoProfileChangelistStr = Module["_kVersionStampBuildFdoProfileChangelistStr"] = (wasmExports["bc"].value) >>> 0;
-  _kVersionStampBuildMemprofProfileChangelistStr = Module["_kVersionStampBuildMemprofProfileChangelistStr"] = (wasmExports["cc"].value) >>> 0;
-  _kVersionStampBuildUsernameStr = Module["_kVersionStampBuildUsernameStr"] = (wasmExports["dc"].value) >>> 0;
-  _kVersionStampBuildHostnameStr = Module["_kVersionStampBuildHostnameStr"] = (wasmExports["ec"].value) >>> 0;
-  _kVersionStampBuildDirectoryStr = Module["_kVersionStampBuildDirectoryStr"] = (wasmExports["fc"].value) >>> 0;
-  _kVersionStampBuildChangelistInt = Module["_kVersionStampBuildChangelistInt"] = (wasmExports["gc"].value) >>> 0;
-  _kVersionStampCitcSnapshotInt = Module["_kVersionStampCitcSnapshotInt"] = (wasmExports["hc"].value) >>> 0;
-  _kVersionStampBuildClientMintStatusInt = Module["_kVersionStampBuildClientMintStatusInt"] = (wasmExports["ic"].value) >>> 0;
-  _kVersionStampBuildTimestampInt = Module["_kVersionStampBuildTimestampInt"] = (wasmExports["jc"].value) >>> 0;
-  _kVersionStampVerifiableInt = Module["_kVersionStampVerifiableInt"] = (wasmExports["kc"].value) >>> 0;
-  _kVersionStampBuildCoverageEnabledInt = Module["_kVersionStampBuildCoverageEnabledInt"] = (wasmExports["lc"].value) >>> 0;
-  _kVersionStampBuildBaselineChangelistInt = Module["_kVersionStampBuildBaselineChangelistInt"] = (wasmExports["mc"].value) >>> 0;
-  _kVersionStampPrecookedTimestampStr = Module["_kVersionStampPrecookedTimestampStr"] = (wasmExports["nc"].value) >>> 0;
-  _kVersionStampPrecookedClientInfoStr = Module["_kVersionStampPrecookedClientInfoStr"] = (wasmExports["oc"].value) >>> 0;
+  _malloc = Module["_malloc"] = wasmExports["mc"];
+  _free = Module["_free"] = wasmExports["nc"];
+  _wgpuDeviceAddRef = wasmExports["oc"];
+  _emwgpuCreateBindGroup = wasmExports["pc"];
+  _emwgpuCreateBindGroupLayout = wasmExports["qc"];
+  _emwgpuCreateCommandBuffer = wasmExports["rc"];
+  _emwgpuCreateCommandEncoder = wasmExports["sc"];
+  _emwgpuCreateComputePassEncoder = wasmExports["tc"];
+  _emwgpuCreateComputePipeline = wasmExports["uc"];
+  _emwgpuCreateExternalTexture = wasmExports["vc"];
+  _emwgpuCreatePipelineLayout = wasmExports["wc"];
+  _emwgpuCreateQuerySet = wasmExports["xc"];
+  _emwgpuCreateRenderBundle = wasmExports["yc"];
+  _emwgpuCreateRenderBundleEncoder = wasmExports["zc"];
+  _emwgpuCreateRenderPassEncoder = wasmExports["Ac"];
+  _emwgpuCreateRenderPipeline = wasmExports["Bc"];
+  _emwgpuCreateSampler = wasmExports["Cc"];
+  _emwgpuCreateSurface = wasmExports["Dc"];
+  _emwgpuCreateTexture = wasmExports["Ec"];
+  _emwgpuCreateTextureView = wasmExports["Fc"];
+  _emwgpuCreateAdapter = wasmExports["Gc"];
+  _emwgpuImportBuffer = wasmExports["Hc"];
+  _emwgpuCreateDevice = wasmExports["Ic"];
+  _emwgpuCreateQueue = wasmExports["Jc"];
+  _emwgpuCreateShaderModule = wasmExports["Kc"];
+  _emwgpuOnCreateComputePipelineCompleted = wasmExports["Lc"];
+  _emwgpuOnWorkDoneCompleted = wasmExports["Mc"];
+  ___getTypeName = wasmExports["bd"];
+  _emscripten_builtin_memalign = wasmExports["cd"];
+  _memalign = wasmExports["dd"];
+  __emscripten_stack_restore = wasmExports["ed"];
+  __emscripten_stack_alloc = wasmExports["fd"];
+  _emscripten_stack_get_current = wasmExports["gd"];
+  dynCall_vi = dynCalls["vi"] = wasmExports["hd"];
+  dynCall_v = dynCalls["v"] = wasmExports["id"];
+  dynCall_ii = dynCalls["ii"] = wasmExports["jd"];
+  dynCall_iii = dynCalls["iii"] = wasmExports["kd"];
+  dynCall_vii = dynCalls["vii"] = wasmExports["ld"];
+  dynCall_i = dynCalls["i"] = wasmExports["md"];
+  dynCall_viii = dynCalls["viii"] = wasmExports["nd"];
+  dynCall_iiii = dynCalls["iiii"] = wasmExports["od"];
+  dynCall_iiiiii = dynCalls["iiiiii"] = wasmExports["pd"];
+  dynCall_viiiii = dynCalls["viiiii"] = wasmExports["qd"];
+  dynCall_fi = dynCalls["fi"] = wasmExports["rd"];
+  dynCall_fii = dynCalls["fii"] = wasmExports["sd"];
+  dynCall_vif = dynCalls["vif"] = wasmExports["td"];
+  dynCall_viif = dynCalls["viif"] = wasmExports["ud"];
+  dynCall_dii = dynCalls["dii"] = wasmExports["vd"];
+  dynCall_viid = dynCalls["viid"] = wasmExports["wd"];
+  dynCall_iiiiiiii = dynCalls["iiiiiiii"] = wasmExports["xd"];
+  dynCall_viiiiiii = dynCalls["viiiiiii"] = wasmExports["yd"];
+  dynCall_viiiiii = dynCalls["viiiiii"] = wasmExports["zd"];
+  dynCall_iiiiiii = dynCalls["iiiiiii"] = wasmExports["Ad"];
+  dynCall_viiii = dynCalls["viiii"] = wasmExports["Bd"];
+  dynCall_iiiii = dynCalls["iiiii"] = wasmExports["Cd"];
+  dynCall_viiif = dynCalls["viiif"] = wasmExports["Dd"];
+  dynCall_iiiif = dynCalls["iiiif"] = wasmExports["Ed"];
+  dynCall_iiijj = dynCalls["iiijj"] = wasmExports["Fd"];
+  dynCall_iijj = dynCalls["iijj"] = wasmExports["Gd"];
+  dynCall_viijj = dynCalls["viijj"] = wasmExports["Hd"];
+  dynCall_vijjijji = dynCalls["vijjijji"] = wasmExports["Id"];
+  dynCall_jiii = dynCalls["jiii"] = wasmExports["Jd"];
+  dynCall_viiij = dynCalls["viiij"] = wasmExports["Kd"];
+  dynCall_jiji = dynCalls["jiji"] = wasmExports["Ld"];
+  dynCall_vijj = dynCalls["vijj"] = wasmExports["Md"];
+  dynCall_ji = dynCalls["ji"] = wasmExports["Nd"];
+  dynCall_jij = dynCalls["jij"] = wasmExports["Od"];
+  dynCall_viijii = dynCalls["viijii"] = wasmExports["Pd"];
+  dynCall_iiiijij = dynCalls["iiiijij"] = wasmExports["Qd"];
+  dynCall_jiij = dynCalls["jiij"] = wasmExports["Rd"];
+  dynCall_jii = dynCalls["jii"] = wasmExports["Sd"];
+  dynCall_vij = dynCalls["vij"] = wasmExports["Td"];
+  dynCall_viij = dynCalls["viij"] = wasmExports["Ud"];
+  dynCall_iij = dynCalls["iij"] = wasmExports["Vd"];
+  dynCall_viiiiiiii = dynCalls["viiiiiiii"] = wasmExports["Wd"];
+  dynCall_iiji = dynCalls["iiji"] = wasmExports["Xd"];
+  dynCall_iiiji = dynCalls["iiiji"] = wasmExports["Yd"];
+  dynCall_iiiiiiiii = dynCalls["iiiiiiiii"] = wasmExports["Zd"];
+  dynCall_ffi = dynCalls["ffi"] = wasmExports["_d"];
+  dynCall_fffi = dynCalls["fffi"] = wasmExports["$d"];
+  dynCall_iiiiiiiiiii = dynCalls["iiiiiiiiiii"] = wasmExports["ae"];
+  dynCall_iiiiiiiiiiii = dynCalls["iiiiiiiiiiii"] = wasmExports["be"];
+  dynCall_iiiiiiiiiiiii = dynCalls["iiiiiiiiiiiii"] = wasmExports["ce"];
+  dynCall_iiiiiiiiiiiiiiii = dynCalls["iiiiiiiiiiiiiiii"] = wasmExports["de"];
+  dynCall_viiiiiiiiii = dynCalls["viiiiiiiiii"] = wasmExports["ee"];
+  dynCall_viiiiiiiiiii = dynCalls["viiiiiiiiiii"] = wasmExports["fe"];
+  dynCall_iiiiiiiiii = dynCalls["iiiiiiiiii"] = wasmExports["ge"];
+  dynCall_iiif = dynCalls["iiif"] = wasmExports["he"];
+  dynCall_viji = dynCalls["viji"] = wasmExports["ie"];
+  dynCall_viiifiii = dynCalls["viiifiii"] = wasmExports["je"];
+  dynCall_fiif = dynCalls["fiif"] = wasmExports["ke"];
+  dynCall_iiiifi = dynCalls["iiiifi"] = wasmExports["le"];
+  dynCall_iiiifiii = dynCalls["iiiifiii"] = wasmExports["me"];
+  dynCall_iiifi = dynCalls["iiifi"] = wasmExports["ne"];
+  dynCall_viiiif = dynCalls["viiiif"] = wasmExports["oe"];
+  dynCall_viiiifii = dynCalls["viiiifii"] = wasmExports["pe"];
+  dynCall_iiiijj = dynCalls["iiiijj"] = wasmExports["qe"];
+  dynCall_viiijjj = dynCalls["viiijjj"] = wasmExports["re"];
+  dynCall_fff = dynCalls["fff"] = wasmExports["se"];
+  dynCall_viifii = dynCalls["viifii"] = wasmExports["te"];
+  dynCall_ff = dynCalls["ff"] = wasmExports["ue"];
+  dynCall_jjj = dynCalls["jjj"] = wasmExports["ve"];
+  dynCall_fiii = dynCalls["fiii"] = wasmExports["we"];
+  dynCall_viiiiiiiiiifi = dynCalls["viiiiiiiiiifi"] = wasmExports["xe"];
+  dynCall_viiiiiiiii = dynCalls["viiiiiiiii"] = wasmExports["ye"];
+  dynCall_viiiffii = dynCalls["viiiffii"] = wasmExports["ze"];
+  dynCall_iiiiiffi = dynCalls["iiiiiffi"] = wasmExports["Ae"];
+  dynCall_viiiiiff = dynCalls["viiiiiff"] = wasmExports["Be"];
+  dynCall_viiiiiiiiiiiii = dynCalls["viiiiiiiiiiiii"] = wasmExports["Ce"];
+  dynCall_viiiiiiiiiiii = dynCalls["viiiiiiiiiiii"] = wasmExports["De"];
+  dynCall_viiiiiiiiiiiiiiiii = dynCalls["viiiiiiiiiiiiiiiii"] = wasmExports["Ee"];
+  dynCall_iifff = dynCalls["iifff"] = wasmExports["Fe"];
+  dynCall_iiifiii = dynCalls["iiifiii"] = wasmExports["Ge"];
+  dynCall_iiff = dynCalls["iiff"] = wasmExports["He"];
+  dynCall_iiffi = dynCalls["iiffi"] = wasmExports["Ie"];
+  dynCall_iiffii = dynCalls["iiffii"] = wasmExports["Je"];
+  dynCall_viiiiiiiiiiiiii = dynCalls["viiiiiiiiiiiiii"] = wasmExports["Ke"];
+  dynCall_iif = dynCalls["iif"] = wasmExports["Le"];
+  dynCall_viiiiiiiiiiiiiii = dynCalls["viiiiiiiiiiiiiii"] = wasmExports["Me"];
+  dynCall_vifi = dynCalls["vifi"] = wasmExports["Ne"];
+  dynCall_vidi = dynCalls["vidi"] = wasmExports["Oe"];
+  dynCall_vijjj = dynCalls["vijjj"] = wasmExports["Pe"];
+  dynCall_vj = dynCalls["vj"] = wasmExports["Qe"];
+  dynCall_iidiiiii = dynCalls["iidiiiii"] = wasmExports["Re"];
+  dynCall_iiiiij = dynCalls["iiiiij"] = wasmExports["Se"];
+  dynCall_iiiiid = dynCalls["iiiiid"] = wasmExports["Te"];
+  dynCall_iiiiijj = dynCalls["iiiiijj"] = wasmExports["Ue"];
+  dynCall_iiiiiijj = dynCalls["iiiiiijj"] = wasmExports["Ve"];
+  _asyncify_start_unwind = wasmExports["We"];
+  _asyncify_stop_unwind = wasmExports["Xe"];
+  _asyncify_start_rewind = wasmExports["Ye"];
+  _asyncify_stop_rewind = wasmExports["Ze"];
+  memory = wasmMemory = wasmExports["Cb"];
+  _kVersionStampBuildChangelistStr = Module["_kVersionStampBuildChangelistStr"] = (wasmExports["Eb"].value) >>> 0;
+  _kVersionStampCitcSnapshotStr = Module["_kVersionStampCitcSnapshotStr"] = (wasmExports["Fb"].value) >>> 0;
+  _kVersionStampCitcWorkspaceIdStr = Module["_kVersionStampCitcWorkspaceIdStr"] = (wasmExports["Gb"].value) >>> 0;
+  _kVersionStampSourceUriStr = Module["_kVersionStampSourceUriStr"] = (wasmExports["Hb"].value) >>> 0;
+  _kVersionStampBuildClientStr = Module["_kVersionStampBuildClientStr"] = (wasmExports["Ib"].value) >>> 0;
+  _kVersionStampBuildClientMintStatusStr = Module["_kVersionStampBuildClientMintStatusStr"] = (wasmExports["Jb"].value) >>> 0;
+  _kVersionStampBuildCompilerStr = Module["_kVersionStampBuildCompilerStr"] = (wasmExports["Kb"].value) >>> 0;
+  _kVersionStampBuildDateTimePstStr = Module["_kVersionStampBuildDateTimePstStr"] = (wasmExports["Lb"].value) >>> 0;
+  _kVersionStampBuildDepotPathStr = Module["_kVersionStampBuildDepotPathStr"] = (wasmExports["Mb"].value) >>> 0;
+  _kVersionStampBuildIdStr = Module["_kVersionStampBuildIdStr"] = (wasmExports["Nb"].value) >>> 0;
+  _kVersionStampBuildInfoStr = Module["_kVersionStampBuildInfoStr"] = (wasmExports["Ob"].value) >>> 0;
+  _kVersionStampBuildLabelStr = Module["_kVersionStampBuildLabelStr"] = (wasmExports["Pb"].value) >>> 0;
+  _kVersionStampBuildTargetStr = Module["_kVersionStampBuildTargetStr"] = (wasmExports["Qb"].value) >>> 0;
+  _kVersionStampBuildTimestampStr = Module["_kVersionStampBuildTimestampStr"] = (wasmExports["Rb"].value) >>> 0;
+  _kVersionStampBuildToolStr = Module["_kVersionStampBuildToolStr"] = (wasmExports["Sb"].value) >>> 0;
+  _kVersionStampG3BuildTargetStr = Module["_kVersionStampG3BuildTargetStr"] = (wasmExports["Tb"].value) >>> 0;
+  _kVersionStampVerifiableStr = Module["_kVersionStampVerifiableStr"] = (wasmExports["Ub"].value) >>> 0;
+  _kVersionStampBuildFdoTypeStr = Module["_kVersionStampBuildFdoTypeStr"] = (wasmExports["Vb"].value) >>> 0;
+  _kVersionStampBuildBaselineChangelistStr = Module["_kVersionStampBuildBaselineChangelistStr"] = (wasmExports["Wb"].value) >>> 0;
+  _kVersionStampBuildLtoTypeStr = Module["_kVersionStampBuildLtoTypeStr"] = (wasmExports["Xb"].value) >>> 0;
+  _kVersionStampBuildPropellerTypeStr = Module["_kVersionStampBuildPropellerTypeStr"] = (wasmExports["Yb"].value) >>> 0;
+  _kVersionStampBuildPghoTypeStr = Module["_kVersionStampBuildPghoTypeStr"] = (wasmExports["Zb"].value) >>> 0;
+  _kVersionStampBuildFdoProfileChangelistStr = Module["_kVersionStampBuildFdoProfileChangelistStr"] = (wasmExports["_b"].value) >>> 0;
+  _kVersionStampBuildMemprofProfileChangelistStr = Module["_kVersionStampBuildMemprofProfileChangelistStr"] = (wasmExports["$b"].value) >>> 0;
+  _kVersionStampBuildUsernameStr = Module["_kVersionStampBuildUsernameStr"] = (wasmExports["ac"].value) >>> 0;
+  _kVersionStampBuildHostnameStr = Module["_kVersionStampBuildHostnameStr"] = (wasmExports["bc"].value) >>> 0;
+  _kVersionStampBuildDirectoryStr = Module["_kVersionStampBuildDirectoryStr"] = (wasmExports["cc"].value) >>> 0;
+  _kVersionStampBuildChangelistInt = Module["_kVersionStampBuildChangelistInt"] = (wasmExports["dc"].value) >>> 0;
+  _kVersionStampCitcSnapshotInt = Module["_kVersionStampCitcSnapshotInt"] = (wasmExports["ec"].value) >>> 0;
+  _kVersionStampBuildClientMintStatusInt = Module["_kVersionStampBuildClientMintStatusInt"] = (wasmExports["fc"].value) >>> 0;
+  _kVersionStampBuildTimestampInt = Module["_kVersionStampBuildTimestampInt"] = (wasmExports["gc"].value) >>> 0;
+  _kVersionStampVerifiableInt = Module["_kVersionStampVerifiableInt"] = (wasmExports["hc"].value) >>> 0;
+  _kVersionStampBuildCoverageEnabledInt = Module["_kVersionStampBuildCoverageEnabledInt"] = (wasmExports["ic"].value) >>> 0;
+  _kVersionStampBuildBaselineChangelistInt = Module["_kVersionStampBuildBaselineChangelistInt"] = (wasmExports["jc"].value) >>> 0;
+  _kVersionStampPrecookedTimestampStr = Module["_kVersionStampPrecookedTimestampStr"] = (wasmExports["kc"].value) >>> 0;
+  _kVersionStampPrecookedClientInfoStr = Module["_kVersionStampPrecookedClientInfoStr"] = (wasmExports["lc"].value) >>> 0;
   __indirect_function_table = wasmExports["__indirect_function_table"];
-  _kVersionStampBuildHasHardeningProtobuf = Module["_kVersionStampBuildHasHardeningProtobuf"] = (wasmExports["Wc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningAbsl = Module["_kVersionStampBuildHasHardeningAbsl"] = (wasmExports["Nc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningCfi = Module["_kVersionStampBuildHasHardeningCfi"] = (wasmExports["Oc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningCfiRecover = Module["_kVersionStampBuildHasHardeningCfiRecover"] = (wasmExports["Pc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningLibcxx = Module["_kVersionStampBuildHasHardeningLibcxx"] = (wasmExports["Qc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningLibcxxBoundedIterators = Module["_kVersionStampBuildHasHardeningLibcxxBoundedIterators"] = (wasmExports["Rc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningPie = Module["_kVersionStampBuildHasHardeningPie"] = (wasmExports["Sc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningSafeStack = Module["_kVersionStampBuildHasHardeningSafeStack"] = (wasmExports["Tc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningSanitizeArrayBounds = Module["_kVersionStampBuildHasHardeningSanitizeArrayBounds"] = (wasmExports["Uc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningStackAutoInit = Module["_kVersionStampBuildHasHardeningStackAutoInit"] = (wasmExports["Vc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningStackProtectors = Module["_kVersionStampBuildHasHardeningStackProtectors"] = (wasmExports["Wc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningUcl = Module["_kVersionStampBuildHasHardeningUcl"] = (wasmExports["Xc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningHeapAutoInit = Module["_kVersionStampBuildHasHardeningHeapAutoInit"] = (wasmExports["Yc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningProtobuf = Module["_kVersionStampBuildHasHardeningProtobuf"] = (wasmExports["Zc"].value) >>> 0;
+  _kVersionStampBuildHasHardeningScudoAlloc = Module["_kVersionStampBuildHasHardeningScudoAlloc"] = (wasmExports["_c"].value) >>> 0;
+  _kVersionStampBuildHasHardeningWx = Module["_kVersionStampBuildHasHardeningWx"] = (wasmExports["$c"].value) >>> 0;
+  _kVersionStampBuildHasHardeningWxPropagate = Module["_kVersionStampBuildHasHardeningWxPropagate"] = (wasmExports["ad"].value) >>> 0;
 }
 
 var wasmImports = {
-  /** @export */ Eb: DefaultErrorReporter,
-  /** @export */ Db: GetAdapterArchitecture,
-  /** @export */ Cb: GetAdapterDescription,
-  /** @export */ Bb: GetAdapterDeviceName,
-  /** @export */ Ab: GetAdapterVendor,
-  /** @export */ zb: JsGetDeviceMaxSubgroupSize,
-  /** @export */ yb: JsGetDeviceMinSubgroupSize,
-  /** @export */ xb: ThrowError,
+  /** @export */ Bb: HasPreinitializedWebGpuDevice,
+  /** @export */ Ab: JsGetDeviceMaxSubgroupSize,
+  /** @export */ zb: JsGetDeviceMinSubgroupSize,
+  /** @export */ yb: PreinitializedWebGpuDeviceHasAdapterInfo,
   /** @export */ wb: __Unwind_RaiseException,
   /** @export */ V: __asyncjs__ReadBufferDataJs,
+  /** @export */ xb: __asyncjs__ReadMappableBufferJs,
   /** @export */ vb: ___syscall_dup,
   /** @export */ ub: ___syscall_faccessat,
-  /** @export */ w: ___syscall_fcntl64,
+  /** @export */ x: ___syscall_fcntl64,
   /** @export */ tb: ___syscall_fstat64,
   /** @export */ sb: ___syscall_ftruncate64,
   /** @export */ rb: ___syscall_getcwd,
@@ -8479,118 +8553,118 @@ var wasmImports = {
   /** @export */ kb: ___syscall_readlinkat,
   /** @export */ jb: ___syscall_rmdir,
   /** @export */ ib: ___syscall_stat64,
-  /** @export */ ia: ___syscall_unlinkat,
+  /** @export */ ha: ___syscall_unlinkat,
   /** @export */ hb: ___syscall_utimensat,
   /** @export */ $a: __abort_js,
-  /** @export */ B: __embind_finalize_value_object,
-  /** @export */ ga: __embind_register_bigint,
+  /** @export */ C: __embind_finalize_value_object,
+  /** @export */ fa: __embind_register_bigint,
   /** @export */ _a: __embind_register_bool,
-  /** @export */ n: __embind_register_class,
-  /** @export */ t: __embind_register_class_class_function,
-  /** @export */ D: __embind_register_class_constructor,
+  /** @export */ o: __embind_register_class,
+  /** @export */ u: __embind_register_class_class_function,
+  /** @export */ G: __embind_register_class_constructor,
   /** @export */ b: __embind_register_class_function,
   /** @export */ Za: __embind_register_emval,
-  /** @export */ T: __embind_register_enum,
-  /** @export */ s: __embind_register_enum_value,
-  /** @export */ fa: __embind_register_float,
-  /** @export */ S: __embind_register_function,
-  /** @export */ x: __embind_register_integer,
-  /** @export */ C: __embind_register_iterable,
+  /** @export */ F: __embind_register_enum,
+  /** @export */ n: __embind_register_enum_value,
+  /** @export */ ea: __embind_register_float,
+  /** @export */ da: __embind_register_function,
+  /** @export */ y: __embind_register_integer,
+  /** @export */ E: __embind_register_iterable,
   /** @export */ p: __embind_register_memory_view,
-  /** @export */ y: __embind_register_optional,
+  /** @export */ w: __embind_register_optional,
   /** @export */ Ya: __embind_register_smart_ptr,
   /** @export */ Xa: __embind_register_std_string,
-  /** @export */ R: __embind_register_std_wstring,
-  /** @export */ A: __embind_register_value_object,
+  /** @export */ T: __embind_register_std_wstring,
+  /** @export */ B: __embind_register_value_object,
   /** @export */ g: __embind_register_value_object_field,
   /** @export */ Wa: __embind_register_void,
-  /** @export */ ea: __emval_await,
+  /** @export */ ca: __emval_await,
   /** @export */ e: __emval_create_invoker,
   /** @export */ a: __emval_decref,
-  /** @export */ v: __emval_get_global,
+  /** @export */ t: __emval_get_global,
   /** @export */ h: __emval_get_property,
   /** @export */ f: __emval_incref,
-  /** @export */ G: __emval_instanceof,
+  /** @export */ J: __emval_instanceof,
   /** @export */ d: __emval_invoke,
-  /** @export */ F: __emval_is_string,
+  /** @export */ Va: __emval_is_number,
+  /** @export */ D: __emval_is_string,
   /** @export */ j: __emval_new_cstring,
   /** @export */ c: __emval_run_destructors,
-  /** @export */ da: __emval_typeof,
-  /** @export */ Va: __gmtime_js,
-  /** @export */ Ua: __localtime_js,
-  /** @export */ Ta: __mktime_js,
-  /** @export */ Sa: __mmap_js,
-  /** @export */ Ra: __munmap_js,
-  /** @export */ Qa: __tzset_js,
+  /** @export */ Ua: __emval_set_property,
+  /** @export */ ba: __emval_typeof,
+  /** @export */ Ta: __gmtime_js,
+  /** @export */ Sa: __localtime_js,
+  /** @export */ Ra: __mktime_js,
+  /** @export */ Qa: __mmap_js,
+  /** @export */ Pa: __munmap_js,
+  /** @export */ Oa: __tzset_js,
   /** @export */ gb: _clock_time_get,
-  /** @export */ Pa: custom_emscripten_dbgn,
-  /** @export */ ca: _emscripten_asm_const_int,
-  /** @export */ Q: _emscripten_errn,
-  /** @export */ Oa: _emscripten_get_heap_max,
+  /** @export */ Na: custom_emscripten_dbgn,
+  /** @export */ Ma: _emscripten_asm_const_int,
+  /** @export */ S: _emscripten_errn,
+  /** @export */ La: _emscripten_get_heap_max,
   /** @export */ m: _emscripten_get_now,
-  /** @export */ ba: _emscripten_has_asyncify,
-  /** @export */ Na: _emscripten_outn,
-  /** @export */ Ma: _emscripten_pc_get_function,
-  /** @export */ La: _emscripten_resize_heap,
-  /** @export */ aa: _emscripten_sleep,
+  /** @export */ Ka: _emscripten_has_asyncify,
+  /** @export */ Ja: _emscripten_outn,
+  /** @export */ Ia: _emscripten_pc_get_function,
+  /** @export */ Ha: _emscripten_resize_heap,
+  /** @export */ aa: _emscripten_return_address,
   /** @export */ $: _emscripten_stack_snapshot,
-  /** @export */ Ka: _emscripten_stack_unwind_buffer,
+  /** @export */ Ga: _emscripten_stack_unwind_buffer,
   /** @export */ _: _emscripten_webgpu_get_device,
-  /** @export */ Ja: _emwgpuBufferDestroy,
-  /** @export */ Ia: _emwgpuBufferGetConstMappedRange,
-  /** @export */ Ha: _emwgpuBufferGetMappedRange,
-  /** @export */ Ga: _emwgpuBufferMapAsync,
-  /** @export */ Fa: _emwgpuBufferUnmap,
-  /** @export */ Ea: _emwgpuBufferWriteMappedRange,
-  /** @export */ o: _emwgpuDelete,
-  /** @export */ Da: _emwgpuDeviceCreateBuffer,
-  /** @export */ Ca: _emwgpuDeviceCreateComputePipelineAsync,
-  /** @export */ Ba: _emwgpuDeviceCreateShaderModule,
-  /** @export */ Aa: _emwgpuDeviceDestroy,
-  /** @export */ za: _emwgpuQueueOnSubmittedWorkDone,
-  /** @export */ ya: _emwgpuWaitAny,
+  /** @export */ Fa: _emwgpuBufferDestroy,
+  /** @export */ Ea: _emwgpuBufferGetMappedRange,
+  /** @export */ Da: _emwgpuBufferUnmap,
+  /** @export */ Ca: _emwgpuBufferWriteMappedRange,
+  /** @export */ q: _emwgpuDelete,
+  /** @export */ Ba: _emwgpuDeviceCreateBuffer,
+  /** @export */ Aa: _emwgpuDeviceCreateComputePipelineAsync,
+  /** @export */ za: _emwgpuDeviceCreateShaderModule,
+  /** @export */ ya: _emwgpuDeviceDestroy,
+  /** @export */ xa: _emwgpuQueueOnSubmittedWorkDone,
+  /** @export */ wa: _emwgpuWaitAny,
   /** @export */ fb: _environ_get,
   /** @export */ eb: _environ_sizes_get,
-  /** @export */ xa: _exit,
-  /** @export */ H: _fd_close,
+  /** @export */ va: _exit,
+  /** @export */ K: _fd_close,
   /** @export */ db: _fd_pread,
-  /** @export */ ha: _fd_read,
+  /** @export */ ga: _fd_read,
   /** @export */ cb: _fd_seek,
-  /** @export */ L: _fd_write,
-  /** @export */ P: hardware_concurrency,
+  /** @export */ M: _fd_write,
+  /** @export */ R: hardware_concurrency,
   /** @export */ bb: _proc_exit,
   /** @export */ ab: _random_get,
-  /** @export */ K: _wgpuBufferGetSize,
-  /** @export */ wa: _wgpuBufferGetUsage,
-  /** @export */ r: _wgpuCommandEncoderBeginComputePass,
-  /** @export */ O: _wgpuCommandEncoderClearBuffer,
+  /** @export */ A: _wgpuBufferGetSize,
+  /** @export */ Q: _wgpuBufferGetUsage,
+  /** @export */ s: _wgpuCommandEncoderBeginComputePass,
+  /** @export */ P: _wgpuCommandEncoderClearBuffer,
   /** @export */ z: _wgpuCommandEncoderCopyBufferToBuffer,
-  /** @export */ va: _wgpuCommandEncoderCopyBufferToTexture,
-  /** @export */ ua: _wgpuCommandEncoderCopyTextureToBuffer,
-  /** @export */ ta: _wgpuCommandEncoderCopyTextureToTexture,
+  /** @export */ ua: _wgpuCommandEncoderCopyBufferToTexture,
+  /** @export */ ta: _wgpuCommandEncoderCopyTextureToBuffer,
+  /** @export */ sa: _wgpuCommandEncoderCopyTextureToTexture,
   /** @export */ l: _wgpuCommandEncoderFinish,
   /** @export */ Z: _wgpuCommandEncoderResolveQuerySet,
-  /** @export */ u: _wgpuComputePassEncoderDispatchWorkgroups,
-  /** @export */ q: _wgpuComputePassEncoderEnd,
-  /** @export */ sa: _wgpuComputePassEncoderSetBindGroup,
-  /** @export */ N: _wgpuComputePassEncoderSetPipeline,
-  /** @export */ ra: _wgpuDeviceCreateBindGroup,
-  /** @export */ qa: _wgpuDeviceCreateBindGroupLayout,
+  /** @export */ v: _wgpuComputePassEncoderDispatchWorkgroups,
+  /** @export */ r: _wgpuComputePassEncoderEnd,
+  /** @export */ ra: _wgpuComputePassEncoderSetBindGroup,
+  /** @export */ O: _wgpuComputePassEncoderSetPipeline,
+  /** @export */ qa: _wgpuDeviceCreateBindGroup,
+  /** @export */ pa: _wgpuDeviceCreateBindGroupLayout,
   /** @export */ k: _wgpuDeviceCreateCommandEncoder,
-  /** @export */ pa: _wgpuDeviceCreateComputePipeline,
-  /** @export */ oa: _wgpuDeviceCreatePipelineLayout,
+  /** @export */ oa: _wgpuDeviceCreateComputePipeline,
+  /** @export */ na: _wgpuDeviceCreatePipelineLayout,
   /** @export */ Y: _wgpuDeviceCreateQuerySet,
-  /** @export */ na: _wgpuDeviceCreateTexture,
-  /** @export */ J: _wgpuDeviceGetAdapterInfo,
-  /** @export */ ma: _wgpuDeviceGetLimits,
-  /** @export */ M: _wgpuDeviceHasFeature,
+  /** @export */ ma: _wgpuDeviceCreateTexture,
+  /** @export */ I: _wgpuDeviceGetAdapterInfo,
+  /** @export */ la: _wgpuDeviceGetLimits,
+  /** @export */ N: _wgpuDeviceHasFeature,
   /** @export */ i: _wgpuQueueSubmit,
-  /** @export */ E: _wgpuQueueWriteBuffer,
-  /** @export */ la: _wgpuQueueWriteTexture,
-  /** @export */ ka: _wgpuTextureCreateView,
-  /** @export */ ja: _wgpuTextureDestroy,
+  /** @export */ H: _wgpuQueueWriteBuffer,
+  /** @export */ ka: _wgpuQueueWriteTexture,
+  /** @export */ ja: _wgpuTextureCreateView,
+  /** @export */ ia: _wgpuTextureDestroy,
   /** @export */ X: _wgpuTextureGetDepthOrArrayLayers,
-  /** @export */ I: _wgpuTextureGetHeight,
+  /** @export */ L: _wgpuTextureGetHeight,
   /** @export */ W: _wgpuTextureGetWidth
 };
 
@@ -8603,13 +8677,13 @@ function applySignatureConversions(wasmExports) {
   var makeWrapper_pp = f => a0 => f(a0) >>> 0;
   var makeWrapper_ppp = f => (a0, a1) => f(a0, a1) >>> 0;
   var makeWrapper_p = f => () => f() >>> 0;
-  wasmExports["pc"] = makeWrapper_pp(wasmExports["pc"]);
+  wasmExports["mc"] = makeWrapper_pp(wasmExports["mc"]);
   wasmExports["realloc"] = makeWrapper_ppp(wasmExports["realloc"]);
-  wasmExports["Xc"] = makeWrapper_pp(wasmExports["Xc"]);
-  wasmExports["Yc"] = makeWrapper_ppp(wasmExports["Yc"]);
-  wasmExports["Zc"] = makeWrapper_ppp(wasmExports["Zc"]);
-  wasmExports["$c"] = makeWrapper_pp(wasmExports["$c"]);
-  wasmExports["ad"] = makeWrapper_p(wasmExports["ad"]);
+  wasmExports["bd"] = makeWrapper_pp(wasmExports["bd"]);
+  wasmExports["cd"] = makeWrapper_ppp(wasmExports["cd"]);
+  wasmExports["dd"] = makeWrapper_ppp(wasmExports["dd"]);
+  wasmExports["fd"] = makeWrapper_pp(wasmExports["fd"]);
+  wasmExports["gd"] = makeWrapper_p(wasmExports["gd"]);
   return wasmExports;
 }
 
