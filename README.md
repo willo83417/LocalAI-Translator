@@ -32,7 +32,7 @@ This is a simple and modern translation app that supports Google Gemini and Open
     </tr>
     <tr>
       <td align="center">
-        <img src="https://github.com/willo83417/LocalAI-Translatorr/blob/gh-pages/screenshots/P5.png" width="200" alt="Screenshot 5"/>
+        <img src="https://github.com/willo83417/LocalAI-Translator/blob/gh-pages/screenshots/P5.png" width="200" alt="Screenshot 5"/>
       </td>
       <td align="center">
         <img src="https://github.com/willo83417/LocalAI-Translator/blob/gh-pages/screenshots/P6.png" width="200" alt="Screenshot 6"/>
