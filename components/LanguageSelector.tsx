@@ -6,9 +6,11 @@ interface LanguageSelectorProps {
     selectedLang: Language;
     setSelectedLang: (lang: Language) => void;
     languages: Language[];
+    compact?: boolean;
+    alignRight?: boolean;
 }
 
-const LanguageSelector: React.FC<LanguageSelectorProps> = ({ selectedLang, setSelectedLang, languages }) => {
+const LanguageSelector: React.FC<LanguageSelectorProps> = ({ selectedLang, setSelectedLang, languages, compact = false, alignRight = false }) => {
     const { t } = useTranslation();
     const [inputValue, setInputValue] = useState(t(selectedLang.name));
     const [isOpen, setIsOpen] = useState(false);
@@ -58,11 +60,15 @@ const LanguageSelector: React.FC<LanguageSelectorProps> = ({ selectedLang, setSe
                 value={inputValue}
                 onChange={handleChange}
                 onFocus={handleFocus}
-                className="text-lg font-semibold text-gray-700 hover:text-blue-600 bg-transparent border-none p-0 focus:ring-0 w-32 sm:w-48 cursor-pointer"
+                className={
+                    compact
+                        ? 'text-sm sm:text-base font-semibold text-gray-700 hover:text-blue-600 bg-transparent border-none p-0 focus:ring-0 w-24 sm:w-36 text-center cursor-pointer truncate'
+                        : 'text-lg font-semibold text-gray-700 hover:text-blue-600 bg-transparent border-none p-0 focus:ring-0 w-32 sm:w-48 cursor-pointer'
+                }
                 placeholder={t('common.searchLanguage') || 'Search...'}
             />
             {isOpen && (
-                <ul className="absolute z-50 mt-1 max-h-60 w-48 sm:w-64 overflow-auto rounded-md bg-white py-1 text-base shadow-lg ring-1 ring-black ring-opacity-5 focus:outline-none sm:text-sm top-full left-0">
+                <ul className={`absolute z-50 mt-1 max-h-60 w-48 sm:w-64 overflow-auto rounded-md bg-white py-1 text-base shadow-lg ring-1 ring-black ring-opacity-5 focus:outline-none sm:text-sm top-full ${alignRight ? 'right-0 sm:left-0 sm:right-auto' : 'left-0'}`}>
                     {filteredLanguages.length > 0 ? (
                         filteredLanguages.map((lang) => (
                             <li

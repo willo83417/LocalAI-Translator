@@ -1,10 +1,48 @@
 /**
- * Gemini 3.5 Live Translate (gemini-3.5-live-translate-preview) Service
- * Direct pure client-side WebSocket implementation of Google GenAI Live API.
+ * Gemini 4 Live Translate (gemini-4-live-translate) & Gemini 4 Live (gemini-4-live) Service
+ * Direct pure client-side WebSocket implementation of Google GenAI Live API (v1beta).
  * This handles real-time microphone stream capture, downsampling to 16kHz PCM,
  * streaming chunks to Gemini over secure WebSocket, parsing the text translation,
  * and queuing/playing back the translated 24kHz PCM audio response in real-time.
  */
+
+export type GeminiLiveModel = 'gemini-4-live-translate' | 'gemini-4-live';
+
+/**
+ * Map UI language codes (e.g. zh-TW, zh-HK, en-US, ja-JP) to the exact
+ * BCP-47 codes supported by Gemini Live Translate API:
+ * - Chinese (Traditional): zh-Hant
+ * - Chinese (Simplified): zh-Hans
+ * - Other languages: base ISO-639-1 code (en, ja, ko, es, fr, de, ru, it, ...)
+ */
+export function resolveLiveTranslateLanguageCode(langCode: string): string {
+    if (!langCode || langCode === 'auto') {
+        return 'zh-Hant';
+    }
+    const normalized = langCode.trim();
+    const lower = normalized.toLowerCase();
+
+    if (lower === 'zh' || lower === 'zh-tw' || lower === 'zh-hk' || lower === 'zh-mo' || lower === 'zh-hant') {
+        return 'zh-Hant';
+    }
+    if (lower === 'zh-cn' || lower === 'zh-sg' || lower === 'zh-hans') {
+        return 'zh-Hans';
+    }
+
+    // Strip region subtag (e.g., en-US -> en, ja-JP -> ja, ko-KR -> ko)
+    const base = lower.split('-')[0];
+    return base || 'en';
+}
+
+export interface GeminiLiveStartOptions {
+    voiceName?: string;
+    model?: GeminiLiveModel;
+    systemInstruction?: string;
+    echoTargetLanguage?: boolean;
+    enableAudioPlayback?: boolean;
+    useTranslationConfig?: boolean;
+    vadSilenceDurationMs?: number;
+}
 
 export interface GeminiLiveServiceCallbacks {
     onOpen?: () => void;
@@ -24,9 +62,11 @@ export class GeminiLiveService {
     private outputAudioCtx: AudioContext | null = null;
     private micStream: MediaStream | null = null;
     private workletNode: AudioWorkletNode | null = null;
+    private workletUrl: string | null = null;
     private callbacks: GeminiLiveServiceCallbacks;
     
     // Playback state
+    private enableAudioPlayback: boolean = false;
     private audioQueue: Float32Array[] = [];
     private nextPlayTime: number = 0;
     private isPlayingAudio: boolean = false;
@@ -38,16 +78,41 @@ export class GeminiLiveService {
     }
 
     /**
-     * Start Gemini 3.5 Live Translate session.
+     * Dynamically toggle translated audio playback (e.g., Text-Only mode).
      */
-    public async start(apiKey: string, targetLangCode: string, voiceName: string = 'Aoede'): Promise<void> {
+    public setAudioPlaybackEnabled(enabled: boolean): void {
+        this.enableAudioPlayback = enabled;
+        if (!enabled) {
+            this.stopPlayback();
+        }
+    }
+
+    /**
+     * Start Gemini 4 Live Translate (or Gemini 4 Live fallback) session.
+     */
+    public async start(
+        apiKey: string,
+        targetLangCode: string,
+        optionsOrVoiceName: string | GeminiLiveStartOptions = 'Aoede'
+    ): Promise<void> {
         if (!apiKey) {
             throw new Error('Gemini API Key is required for Live Translate.');
         }
 
+        const options: GeminiLiveStartOptions = typeof optionsOrVoiceName === 'string'
+            ? { voiceName: optionsOrVoiceName }
+            : optionsOrVoiceName;
+
+        const voiceName = options.voiceName || 'Aoede';
+        const model: GeminiLiveModel = options.model || 'gemini-4-live-translate';
+        const systemInstruction = options.systemInstruction;
+        const echoTargetLanguage = options.echoTargetLanguage ?? true;
+        const useTranslationConfig = options.useTranslationConfig ?? (model === 'gemini-4-live-translate');
+        this.enableAudioPlayback = options.enableAudioPlayback ?? false;
+
         this.updateStatus('connecting');
 
-        const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=${apiKey}`;
+        const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${apiKey}`;
 
         try {
             this.ws = new WebSocket(wsUrl);
@@ -55,7 +120,15 @@ export class GeminiLiveService {
 
             this.ws.onopen = () => {
                 this.updateStatus('connected');
-                this.sendSetup(targetLangCode, voiceName);
+                this.sendSetup({
+                    model,
+                    targetLangCode,
+                    voiceName,
+                    systemInstruction,
+                    echoTargetLanguage,
+                    useTranslationConfig,
+                    vadSilenceDurationMs: options.vadSilenceDurationMs
+                });
                 this.startMicrophone();
                 if (this.callbacks.onOpen) {
                     this.callbacks.onOpen();
@@ -116,40 +189,63 @@ export class GeminiLiveService {
         }
     }
 
-    private sendSetup(targetLangCode: string, voiceName: string): void {
+    private sendSetup(params: {
+        model: GeminiLiveModel;
+        targetLangCode: string;
+        voiceName: string;
+        systemInstruction?: string;
+        echoTargetLanguage: boolean;
+        useTranslationConfig: boolean;
+        vadSilenceDurationMs?: number;
+    }): void {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
-        // Map and sanitize target language code to full regional codes for Gemini Live API
-        let resolvedTargetLang = targetLangCode;
-        if (resolvedTargetLang === 'zh') {
-            resolvedTargetLang = 'zh-Hant';
-        } else if (resolvedTargetLang === 'zh-Hans') {
-            resolvedTargetLang = 'zh-Hans';
-        }
-		console.log("國家代碼:", resolvedTargetLang);
-        const setupMessage = {
-            setup: {
-                model: 'models/gemini-3.5-live-translate-preview',
-                inputAudioTranscription: {},
-                outputAudioTranscription: {},
-                generationConfig: {
-                    responseModalities: ['AUDIO'],
-                    speechConfig: {
-                        voiceConfig: {
-                            prebuiltVoiceConfig: {
-                                voiceName: voiceName
-                            }
-                        }
-                    },
-                    translationConfig: {
-                        targetLanguageCode: resolvedTargetLang,
-                        echoTargetLanguage: true
+        // Map to official Gemini Live Translate BCP-47 language code (e.g. zh-Hant, zh-Hans, en, ja)
+        const resolvedTargetLang = resolveLiveTranslateLanguageCode(params.targetLangCode);
+
+        const generationConfig: Record<string, any> = {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+                voiceConfig: {
+                    prebuiltVoiceConfig: {
+                        voiceName: params.voiceName
                     }
                 }
             }
         };
 
-        this.ws.send(JSON.stringify(setupMessage));
+        if (params.useTranslationConfig) {
+            generationConfig.translationConfig = {
+                targetLanguageCode: resolvedTargetLang,
+                echoTargetLanguage: params.echoTargetLanguage
+            };
+        }
+
+        const setupPayload: Record<string, any> = {
+            model: `models/${params.model}`,
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            generationConfig
+        };
+
+        // Configure server-side VAD relaxation when supported (gemini-4-live)
+        if (!params.useTranslationConfig && params.vadSilenceDurationMs) {
+            setupPayload.realtimeInputConfig = {
+                automaticActivityDetection: {
+                    disabled: false,
+                    endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
+                    silenceDurationMs: params.vadSilenceDurationMs
+                }
+            };
+        }
+
+        if (params.systemInstruction && params.systemInstruction.trim()) {
+            setupPayload.systemInstruction = {
+                parts: [{ text: params.systemInstruction.trim() }]
+            };
+        }
+
+        this.ws.send(JSON.stringify({ setup: setupPayload }));
     }
 
     private async startMicrophone(): Promise<void> {
@@ -186,8 +282,8 @@ export class GeminiLiveService {
             `;
 
             const blob = new Blob([workletCode], { type: 'application/javascript' });
-            const workletUrl = URL.createObjectURL(blob);
-            await this.inputAudioCtx.audioWorklet.addModule(workletUrl);
+            this.workletUrl = URL.createObjectURL(blob);
+            await this.inputAudioCtx.audioWorklet.addModule(this.workletUrl);
             
             this.workletNode = new AudioWorkletNode(this.inputAudioCtx, 'audio-processor');
             
@@ -200,12 +296,10 @@ export class GeminiLiveService {
 
                 const audioMessage = {
                     realtimeInput: {
-                        mediaChunks: [
-                            {
-                                mimeType: 'audio/pcm',
-                                data: base64Audio
-                            }
-                        ]
+                        audio: {
+                            mimeType: 'audio/pcm;rate=16000',
+                            data: base64Audio
+                        }
                     }
                 };
 
@@ -231,6 +325,11 @@ export class GeminiLiveService {
     }
 
     private handleServerMessage(message: any): void {
+        if (message.error && this.callbacks.onError) {
+            this.callbacks.onError(message.error.message || 'Gemini Live API error');
+            return;
+        }
+
         const serverContent = message.serverContent;
         if (!serverContent) return;
 
@@ -259,11 +358,9 @@ export class GeminiLiveService {
                     this.callbacks.onText(part.text);
                 }
 
-                // Process audio chunk (Disabled translated audio playback as requested by user)
-                /*
-                if (part.inlineData && part.inlineData.data) {
+                // Process audio chunk (24kHz PCM) when audio playback is enabled
+                if (this.enableAudioPlayback && part.inlineData && part.inlineData.data) {
                     const mimeType = part.inlineData.mimeType || '';
-                    // Update playout sample rate if specified in mimetype, e.g. "audio/pcm;rate=24000"
                     const rateMatch = mimeType.match(/rate=(\d+)/);
                     if (rateMatch) {
                         this.playbackSampleRate = parseInt(rateMatch[1], 10);
@@ -275,7 +372,6 @@ export class GeminiLiveService {
                     
                     this.queueAudioChunk(float32Data);
                 }
-                */
             }
         }
 
@@ -379,6 +475,11 @@ export class GeminiLiveService {
                 this.workletNode.disconnect();
             } catch (e) {}
             this.workletNode = null;
+        }
+
+        if (this.workletUrl) {
+            URL.revokeObjectURL(this.workletUrl);
+            this.workletUrl = null;
         }
 
         if (this.inputAudioCtx) {

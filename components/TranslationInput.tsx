@@ -4,6 +4,7 @@ import type { Language } from '../types';
 import { LANGUAGES } from '../constants';
 import LanguageSelector from './LanguageSelector';
 import { CameraIcon, TranslateIcon, XIcon, MicrophoneIcon, SettingsIcon, WifiIcon, WifiOffIcon, StopIcon, SwapIcon } from './icons';
+import { MessagesSquare } from 'lucide-react';
 
 interface TranslationInputProps {
     inputText: string;
@@ -17,6 +18,8 @@ interface TranslationInputProps {
     onToggleRecording: () => void;
     onOpenCamera: () => void;
     onOpenSettings: () => void;
+    onOpenConversation?: () => void;
+    showConversationButton?: boolean;
     onSwapLanguages: () => void;
     isOnline: boolean;
     isOfflineModeEnabled: boolean;
@@ -38,6 +41,8 @@ const TranslationInput: React.FC<TranslationInputProps> = ({
     onToggleRecording,
     onOpenCamera,
     onOpenSettings,
+    onOpenConversation,
+    showConversationButton,
     onSwapLanguages,
     isOnline,
     isOfflineModeEnabled,
@@ -81,6 +86,16 @@ const TranslationInput: React.FC<TranslationInputProps> = ({
                     <div title={isOnline ? t('translationInput.online') : t('translationInput.offline')}>
                         {isOnline ? <WifiIcon className="text-green-500"/> : <WifiOffIcon className="text-gray-400"/>}
                     </div>
+                    {showConversationButton && onOpenConversation && (
+                        <button
+                            onClick={onOpenConversation}
+                            className="hover:text-blue-500 transition-colors"
+                            aria-label={t('conversation.openButton')}
+                            title={t('conversation.openButton')}
+                        >
+                            <MessagesSquare className="w-5 h-5" />
+                        </button>
+                    )}
                     <button onClick={onOpenCamera} className="hover:text-blue-500" aria-label={t('translationInput.cameraAriaLabel')}><CameraIcon /></button>
                     <button onClick={onOpenSettings} className="hover:text-blue-500" aria-label={t('translationInput.settingsAriaLabel')}><SettingsIcon /></button>
                 </div>

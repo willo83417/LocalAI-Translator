@@ -411,3 +411,31 @@ export function convertOcrToLensBlocks(
             };
         });
 }
+
+/**
+ * Extracts plain reading-order text from EsearchOCROutput.
+ */
+export function processOcrResult(result: EsearchOCROutput): string {
+    // 1. Prefer esearch-ocr's native layout analysis columns
+    if (result.columns && result.columns.length > 0) {
+        const columnTexts = result.columns
+            .map(col => col.parragraphs.map(p => p.parse.text).filter(Boolean).join('\n'))
+            .filter(t => t.trim().length > 0);
+        if (columnTexts.length > 0) {
+            return columnTexts.join('\n\n');
+        }
+    }
+
+    // 2. Next fallback: native reading-order paragraphs
+    if (result.parragraphs && result.parragraphs.length > 0) {
+        const text = result.parragraphs.map(p => p.text).filter(Boolean).join('\n');
+        if (text.trim().length > 0) return text;
+    }
+
+    // 3. Fallback: raw detected items
+    if (result.src && result.src.length > 0) {
+        return result.src.map(i => i.text).filter(Boolean).join('\n');
+    }
+
+    return '';
+}

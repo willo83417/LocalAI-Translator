@@ -4,7 +4,13 @@ import type { OcrEngineStatus, EsearchOCROutput, OcrModelConfig } from '../types
 export const usePaddleOcr = () => {
     const workerRef = useRef<Worker | null>(null);
     const [status, setStatus] = useState<OcrEngineStatus>('uninitialized');
+    const statusRef = useRef<OcrEngineStatus>('uninitialized');
     const [error, setError] = useState<string | null>(null);
+
+    const updateStatus = useCallback((nextStatus: OcrEngineStatus) => {
+        statusRef.current = nextStatus;
+        setStatus(nextStatus);
+    }, []);
     
     // Use refs for callbacks to avoid stale closures in worker event listener
     const pendingResolveRef = useRef<((value: any) => void) | null>(null);
@@ -32,12 +38,12 @@ export const usePaddleOcr = () => {
             //console.log(`[usePaddleOcr] Worker message: ${type}`, payload);
             switch (type) {
                 case 'status':
-                    setStatus(payload);
+                    updateStatus(payload);
                     break;
                 case 'error':
                     //console.error('[usePaddleOcr] Worker reported error:', payload);
                     setError(payload);
-                    setStatus('error');
+                    updateStatus('error');
                     if (pendingRejectRef.current) {
                         pendingRejectRef.current(new Error(payload));
                         pendingRejectRef.current = null;
@@ -64,7 +70,7 @@ export const usePaddleOcr = () => {
         worker.onerror = (err) => {
             //console.error('[usePaddleOcr] Worker terminal error:', err);
             setError('Worker error: ' + (err.message || 'Unknown error'));
-            setStatus('error');
+            updateStatus('error');
             if (pendingRejectRef.current) {
                 pendingRejectRef.current(new Error('Worker crashed'));
                 pendingRejectRef.current = null;
@@ -75,31 +81,31 @@ export const usePaddleOcr = () => {
 
         workerRef.current = worker;
         return worker;
-    }, [cleanup]);
+    }, [cleanup, updateStatus]);
 
     const unloadOcr = useCallback(() => {
         //console.log('[usePaddleOcr] Unloading OCR...');
         if (workerRef.current) {
             workerRef.current.postMessage({ type: 'unload' });
         }
-        setStatus('uninitialized');
+        updateStatus('uninitialized');
         setError(null);
-    }, []);
+    }, [updateStatus]);
 
     const initializeOcr = useCallback(async (modelConfig: OcrModelConfig) => {
         //console.log('[usePaddleOcr] initializeOcr called with config:', modelConfig);
-        setStatus('initializing');
+        updateStatus('initializing');
         const worker = initWorker();
         worker.postMessage({ type: 'load', payload: modelConfig });
-    }, [initWorker]);
+    }, [initWorker, updateStatus]);
 
     const recognize = useCallback(async (
         image: HTMLImageElement | HTMLCanvasElement,
         onProgress?: (chunk: string) => void
     ): Promise<{ result: EsearchOCROutput, time: number } | null> => {
-        //console.log('[usePaddleOcr] recognize called, status:', status);
-        if (status !== 'ready' || !workerRef.current) {
-            //console.warn('[usePaddleOcr] recognize called but not ready. Status:', status);
+        //console.log('[usePaddleOcr] recognize called, status:', statusRef.current);
+        if (statusRef.current !== 'ready' || !workerRef.current) {
+            //console.warn('[usePaddleOcr] recognize called but not ready. Status:', statusRef.current);
             return null;
         }
 
@@ -108,6 +114,7 @@ export const usePaddleOcr = () => {
             const imageBitmap = await createImageBitmap(image);
             //console.log('[usePaddleOcr] ImageBitmap created, sending to worker...');
             
+            let timeoutId: ReturnType<typeof setTimeout> | undefined;
             return new Promise<{ result: EsearchOCROutput, time: number } | null>((resolve, reject) => {
                 pendingResolveRef.current = resolve;
                 pendingRejectRef.current = reject;
@@ -117,7 +124,7 @@ export const usePaddleOcr = () => {
                     pendingProgressRef.current = null;
                 }
                 
-                const timeoutId = setTimeout(() => {
+                timeoutId = setTimeout(() => {
                     if (pendingResolveRef.current === resolve) {
                         //console.error('[usePaddleOcr] Recognition timed out after 40s');
                         pendingResolveRef.current = null;
@@ -138,15 +145,15 @@ export const usePaddleOcr = () => {
                     reject(new Error('Worker not initialized'));
                 }
             }).finally(() => {
-                // The actual timeout cleanup is handled inside the timeout or message listeners
-                // But we can clear it if we tracked it differently. 
-                // For simplicity here, the resolve/reject logic inside onmessage handles it.
+                if (timeoutId !== undefined) {
+                    clearTimeout(timeoutId);
+                }
             });
         } catch (err) {
             //console.error('[usePaddleOcr] Failed to create ImageBitmap or start OCR:', err);
             return null;
         }
-    }, [status]);
+    }, []);
 
     return { status, error, recognize, initializeOcr, unloadOcr };
 };

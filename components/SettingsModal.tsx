@@ -595,7 +595,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                                         <p className="text-[11px] text-gray-500 flex items-center gap-1 bg-indigo-50 border border-indigo-100 rounded p-1.5 mt-0.5">
                                             <span className="shrink-0 text-indigo-500">🚀</span>
                                             <span className="text-indigo-700 leading-normal">
-                                                語音通話與麥克風按鈕已自動啟用 <b>gemini-3.5-live-translate</b> 雙向即時口譯，免去手動切換的繁瑣事宜！
+                                                語音通話與麥克風按鈕已自動啟用 <b>gemini-4-live-translate</b> 雙向即時口譯，免去手動切換的繁瑣事宜！
                                             </span>
                                         </p>
                                     </div>

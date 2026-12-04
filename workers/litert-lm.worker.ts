@@ -61,7 +61,7 @@ const createConversationWithOptions = async (eng: Engine, opts?: any, systemProm
 
 let initInProgress = false;
 
-const CDN_URL = 'https://cdn.jsdelivr.net/npm/@litert-lm/core@0.19.0/wasm';
+const CDN_URL = 'https://cdn.jsdelivr.net/npm/@litert-lm/core@0.20.1/wasm';
 const LOCAL_URL = '/assets/wasm';
 
 const ensureLiteRtLmLoaded = async () => {

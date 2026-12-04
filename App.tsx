@@ -8,6 +8,7 @@ import SettingsModal from './components/SettingsModal';
 import HistoryModal from './components/HistoryModal';
 import ExpandedTextModal from './components/ExpandedTextModal';
 import LensOverlayModal from './components/LensOverlayModal';
+import ConversationModal from './components/ConversationModal';
 import { translateTextStream as translateTextGeminiStream, translateImage as translateImageGemini, translateImageWithLens as translateImageWithLensGemini, transcribeAudioGemini } from './services/geminiService';
 import { translateTextStream as translateTextOpenAIStream, translateImage as translateImageOpenAI, translateImageWithLens as translateImageWithLensOpenAI, transcribeAudioOpenAI } from './services/openaiService';
 import { downloadManager, type DownloadProgress } from './services/downloadManager';
@@ -16,7 +17,7 @@ import { useWebSpeech } from './hooks/useWebSpeech';
 import { usePaddleOcr } from './hooks/usePaddleOcr';
 import { deleteOcrModelCache } from './utils/db';
 import { filterVoicesForLanguage, normalizeWebSpeechLang, getLanguagePromptDescription } from './utils/speechUtils';
-import { convertOcrToLensBlocks } from './utils/ocrLensUtils';
+import { convertOcrToLensBlocks, processOcrResult } from './utils/ocrLensUtils';
 import { translateOfflineLensBlocks } from './services/offlineLensService';
 import type { Language, TranslationHistoryItem, CustomOfflineModel, EsearchOCROutput, EsearchOCRItem, AsrEngineType, NemotronProfile, NemotronBeamWidth, ImageLensResult } from './types';
 import { LANGUAGES, OFFLINE_MODELS, OFFLINE_MODELS_TS, ASR_MODELS, OCR_MODELS } from './constants';
@@ -154,31 +155,6 @@ const processAudioToWav = async (audioBlob: Blob, noiseSuppression: boolean, gai
     return float32SamplesToWavBlob(audioData, 16000);
 };
 
-// --- OCR Processing Logic ---
-const processOcrResult = (result: EsearchOCROutput): string => {
-    // 1. Prefer esearch-ocr's native layout analysis columns
-    if (result.columns && result.columns.length > 0) {
-        const columnTexts = result.columns
-            .map(col => col.parragraphs.map(p => p.parse.text).filter(Boolean).join('\n'))
-            .filter(t => t.trim().length > 0);
-        if (columnTexts.length > 0) {
-            return columnTexts.join('\n\n');
-        }
-    }
-
-    // 2. Next fallback: native reading-order paragraphs
-    if (result.parragraphs && result.parragraphs.length > 0) {
-        const text = result.parragraphs.map(p => p.text).filter(Boolean).join('\n');
-        if (text.trim().length > 0) return text;
-    }
-
-    // 3. Fallback: raw detected items
-    if (result.src && result.src.length > 0) {
-        return result.src.map(i => i.text).filter(Boolean).join('\n');
-    }
-
-    return "";
-};
 // --- END OCR ---
 
 
@@ -229,6 +205,7 @@ const App: React.FC = () => {
     const [isSettingsOpen, setIsSettingsOpen] = useState(false);
     const [isHistoryOpen, setIsHistoryOpen] = useState(false);
     const [isExpandedTextOpen, setIsExpandedTextOpen] = useState(false);
+    const [isConversationOpen, setIsConversationOpen] = useState(false);
     const [isLensModalOpen, setIsLensModalOpen] = useState(false);
     const [isLensLoading, setIsLensLoading] = useState(false);
     const [lensResult, setLensResult] = useState<ImageLensResult | null>(null);
@@ -423,11 +400,11 @@ const App: React.FC = () => {
         };
     }, []);
 
-    // Gemini 3.5 Live Service State & Ref
+    // Gemini 4 Live Service State & Ref
     const liveServiceRef = useRef<GeminiLiveService | null>(null);
     const [liveStatus, setLiveStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'listening'>('disconnected');
 
-    // Refs for streaming text accumulation in Gemini 3.5 Live Translate
+    // Refs for streaming text accumulation in Gemini 4 Live Translate
     const accumulatedInputRef = useRef('');
     const accumulatedTranslatedRef = useRef('');
     const currentActiveInputRef = useRef('');
@@ -580,7 +557,7 @@ const App: React.FC = () => {
     const isModelDownloaded = isOfflineModeEnabled && !!offlineModelName && (isTSModelSelected || downloadProgress[offlineModelName]?.status === 'completed');
     const isOfflineModelReady = isModelDownloaded && isOfflineModelInitialized;
     const isGeminiLiveModel = onlineProvider === 'gemini' && !isOfflineModeEnabled;
-    const textModelName = modelName === 'gemini-3.5-live-translate-preview' ? 'gemini-3.5-flash-lite' : modelName;
+    const textModelName = (modelName === 'gemini-3.5-live-translate-preview' || modelName === 'gemini-4-live-translate') ? 'gemini-3.5-flash-lite' : modelName;
 
     const performTranslate = useCallback(async (textToTranslate: string) => {
         if (!textToTranslate.trim()) {
@@ -1809,8 +1786,13 @@ const App: React.FC = () => {
                 setIsRecording(true);
                 isReverseTranslateRef.current = false;
                 setInputText(t('notifications.liveTranslateListening'));
-                const targetLangCode = targetLang.code === 'auto' ? 'zh' : (targetLang.code === 'zh-Hans' ? 'zh-Hans' : (targetLang.asrCode || targetLang.code));
-                liveServiceRef.current?.start(apiKey, targetLangCode);
+                const targetLangCode = targetLang.code === 'auto' ? 'zh-TW' : targetLang.code;
+                liveServiceRef.current?.start(apiKey, targetLangCode, {
+                    model: 'gemini-4-live-translate',
+                    systemInstruction: `You are a professional real-time speech translator. Translate spoken input naturally and accurately into ${t(targetLang.name)} (${targetLangCode}). Output ONLY the translation without explanations or conversational filler.`,
+                    echoTargetLanguage: true,
+                    enableAudioPlayback: false,
+                });
             }
             return;
         }
@@ -1998,8 +1980,13 @@ const App: React.FC = () => {
                 setIsAstRecording(true);
                 isReverseTranslateRef.current = true;
                 setInputText(t('notifications.liveTranslateListeningReverse'));
-                const targetLangCode = sourceLang.code === 'auto' ? 'zh' : (sourceLang.code === 'zh-Hans' ? 'zh-Hans' : (sourceLang.asrCode || sourceLang.code));
-                liveServiceRef.current?.start(apiKey, targetLangCode);
+                const targetLangCode = sourceLang.code === 'auto' ? 'zh-TW' : sourceLang.code;
+                liveServiceRef.current?.start(apiKey, targetLangCode, {
+                    model: 'gemini-4-live-translate',
+                    systemInstruction: `You are a professional real-time speech translator. Translate spoken input naturally and accurately into ${t(sourceLang.name)} (${targetLangCode}). Output ONLY the translation without explanations or conversational filler.`,
+                    echoTargetLanguage: true,
+                    enableAudioPlayback: false,
+                });
             }
             return;
         }
@@ -2355,6 +2342,31 @@ const App: React.FC = () => {
             if (!isOnline) throw new Error(t('notifications.offlineImageTranslateError'));
             
             const targetLangPrompt = getLanguagePromptDescription(targetLang.code);
+            const sourceLangPrompt = sourceLang.code === 'auto' ? 'Auto Detect' : getLanguagePromptDescription(sourceLang.code);
+            const openaiOcrFallback = {
+                ocrStatus: ocrEngineStatus,
+                recognize,
+                initializeOcr: () => {
+                    const ocrModelConfig = { key: selectedOcrModel, ...OCR_MODELS[selectedOcrModel].paths };
+                    initializeOcr(ocrModelConfig);
+                },
+                sourceLang: sourceLangPrompt,
+                onFallbackNotice: () => {
+                    showNotification(t('notifications.visionFallbackToPaddleOcr'), 'info');
+                },
+                onOcrTextReady: (extractedText: string) => {
+                    setInputText(extractedText);
+                    if (!enableLens) {
+                        setTranslatedText('');
+                    }
+                },
+                onTranslationChunk: (accumulatedTranslated: string) => {
+                    if (!enableLens) {
+                        setTranslatedText(accumulatedTranslated);
+                    }
+                }
+            };
+
             let fullSource = '';
             let fullTranslated = '';
             let lensBlocks: ImageLensResult['blocks'] = [];
@@ -2364,7 +2376,7 @@ const App: React.FC = () => {
                 if (onlineProvider === 'openai') {
                     if (!apiKey) throw new Error("OpenAI API Key is not set.");
                     if (!openaiApiUrl) throw new Error("OpenAI API URL is not set.");
-                    lensRes = await translateImageWithLensOpenAI(imageDataUrl, targetLangPrompt, apiKey, textModelName, openaiApiUrl);
+                    lensRes = await translateImageWithLensOpenAI(imageDataUrl, targetLangPrompt, apiKey, textModelName, openaiApiUrl, openaiOcrFallback);
                 } else {
                     if (!apiKey) throw new Error("Gemini API Key is not set.");
                     lensRes = await translateImageWithLensGemini(imageDataUrl, targetLangPrompt, apiKey, textModelName);
@@ -2385,7 +2397,7 @@ const App: React.FC = () => {
                 if (onlineProvider === 'openai') {
                     if (!apiKey) throw new Error("OpenAI API Key is not set.");
                     if (!openaiApiUrl) throw new Error("OpenAI API URL is not set.");
-                    result = await translateImageOpenAI(imageDataUrl, targetLangPrompt, apiKey, textModelName, openaiApiUrl);
+                    result = await translateImageOpenAI(imageDataUrl, targetLangPrompt, apiKey, textModelName, openaiApiUrl, openaiOcrFallback);
                 } else {
                     if (!apiKey) throw new Error("Gemini API Key is not set.");
                     result = await translateImageGemini(imageDataUrl, targetLangPrompt, apiKey, textModelName);
@@ -2688,6 +2700,11 @@ const App: React.FC = () => {
                         onToggleRecording={handleToggleRecording}
                         onOpenCamera={() => setIsCameraOpen(true)}
                         onOpenSettings={() => setIsSettingsOpen(true)}
+                        onOpenConversation={() => {
+                            stopAllRecordings();
+                            setIsConversationOpen(true);
+                        }}
+                        showConversationButton={isGeminiLiveModel}
                         onSwapLanguages={handleSwapLanguages}
                         isOnline={isOnline}
                         isOfflineModeEnabled={isOfflineModeEnabled}
@@ -2709,6 +2726,25 @@ const App: React.FC = () => {
             )}
 
             {isCameraOpen && <CameraView onClose={() => setIsCameraOpen(false)} onImageCaptured={handleImageCaptured} imageFormat={(!isOfflineModeEnabled && onlineProvider === 'openai') ? 'image/jpeg' : 'image/webp'} />}
+
+            {isConversationOpen && (
+                <ConversationModal
+                    isOpen={isConversationOpen}
+                    onClose={() => setIsConversationOpen(false)}
+                    apiKey={apiKey}
+                    initialLangA={sourceLang}
+                    initialLangB={targetLang}
+                    onSpeakText={(text, langCode) => {
+                        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+                            window.speechSynthesis.cancel();
+                            const utterance = new SpeechSynthesisUtterance(text);
+                            utterance.lang = normalizeWebSpeechLang(langCode);
+                            window.speechSynthesis.speak(utterance);
+                        }
+                    }}
+                    onShowNotification={showNotification}
+                />
+            )}
             
             {isSettingsOpen && (
                 <SettingsModal 
