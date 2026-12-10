@@ -862,11 +862,11 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                                                 disabled={!isOfflineAsrEnabled}
                                                 className="mt-1 block w-full pl-3 pr-10 py-2 text-base border-gray-300 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm rounded-md"
                                             >
-                                                <option value="TURBO">TURBO (80)</option>
-                                                <option value="FAST">FAST (160)</option>
-                                                <option value="BALANCED">BALANCED (320)</option>
-                                                <option value="NORMAL">NORMAL (560)</option>
-                                                <option value="HIGH">HIGH (1120)</option>
+                                                <option value="HIGH">HIGH (1120ms - Fastest Throughput)</option>
+                                                <option value="NORMAL">NORMAL (560ms - Balanced / Default)</option>
+                                                <option value="BALANCED">BALANCED (320ms)</option>
+                                                <option value="FAST">FAST (160ms - Low Latency)</option>
+                                                <option value="TURBO">TURBO (80ms - Ultra Low Latency / Heavy GPU)</option>
                                             </select>
                                         </div>
                                         <div>

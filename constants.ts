@@ -74,7 +74,7 @@ export const OFFLINE_MODELS_TS = [
   { 
         name: 'Gemma-4-E4B-it (4.5 GB)', 
         value: 'onnx-community/gemma-4-E4B-it-ONNX', 
-        dtype: 'q4',
+        dtype: 'q4f16',
 		generationMode: 'Gemma4ForConditionalGeneration'
   },
   { 

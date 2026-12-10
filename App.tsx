@@ -1580,8 +1580,8 @@ const App: React.FC = () => {
                 await audioContext.audioWorklet.addModule((globalThis as any).fluidVadWorkletV3Url);
                 const processor = new AudioWorkletNode(audioContext, "fluidvad-processor");
 
-                // Trigger interval: ~9 frames (288ms) for Nemotron, ~16 frames (512ms) on mobile / 12 frames (384ms) on desktop for Qwen3/Whisper
-                const streamIntervalFrames = asrEngine === 'nemotron' ? 9 : (isMobileDevice ? 16 : 12);
+                // Trigger interval: aligned to Nemotron block cadence (~448ms desktop / ~576ms mobile), ~512ms mobile / ~384ms desktop for Qwen3/Whisper
+                const streamIntervalFrames = asrEngine === 'nemotron' ? (isMobileDevice ? 18 : 14) : (isMobileDevice ? 16 : 12);
                 const activeCallback = onDataAvailable || onChunkAvailable;
 
                 // Direct zero-main-thread pipe: AudioWorkletNode.port <-> MessageChannel <-> vadWorkerRef

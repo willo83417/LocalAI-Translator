@@ -129,6 +129,21 @@ class Transcriber {
                 device: "webgpu",
             });
             
+            // Pre-compile WebGPU shaders on desktop with a tiny 1-token warmup pass
+            if (!isMobileDevice) {
+                try {
+                    post({ type: 'log', payload: `Warming up WebGPU shaders for ${modelId}...` });
+                    await this.transcriber(new Float32Array(16000), {
+                        language: 'chinese',
+                        task: 'transcribe',
+                        max_new_tokens: 1,
+                        temperature: 0.0,
+                    });
+                } catch (warmupErr) {
+                    console.warn('[Whisper ASR] Shader warmup skipped:', warmupErr);
+                }
+            }
+
             post({ type: 'loaded', payload: true });
             post({ type: 'log', payload: `Model ${modelId} loaded successfully on WebGPU.` });
         } catch (error) {

@@ -5,7 +5,7 @@ if (typeof (globalThis as any).SharedArrayBuffer === 'undefined') {
 
 import type * as OrtType from 'onnxruntime-web/webgpu';
 import { toTraditionalChinese, isTraditionalChinese } from '../utils/chineseConverter';
-import { getOrt } from '../utils/wasmSupport';
+import { getOrt, configureOrtEnv } from '../utils/wasmSupport';
 
 let ort: typeof OrtType;
 
@@ -118,6 +118,51 @@ function f32ToF16Fallback(src: Float32Array): Uint16Array {
     return out;
 }
 
+function f32ToF16Into(src: Float32Array, out: Uint16Array, outOffset: number = 0): void {
+    if (hasFloat16Array) {
+        const F16 = (globalThis as any).Float16Array;
+        const f16 = new F16(out.buffer, out.byteOffset + (outOffset << 1), src.length);
+        f16.set(src);
+        return;
+    }
+    const f32 = new Float32Array(1);
+    const u32 = new Uint32Array(f32.buffer);
+    for (let i = 0; i < src.length; i++) {
+        f32[0] = src[i];
+        const x = u32[0];
+        const sign = (x >>> 16) & 0x8000;
+        const exp = (x >>> 23) & 0xff;
+        const mant = x & 0x7fffff;
+        if (exp === 0xff) {
+            out[outOffset + i] = sign | 0x7c00 | (mant ? 0x200 : 0);
+            continue;
+        }
+        const e = exp - 112;
+        if (e >= 0x1f) {
+            out[outOffset + i] = sign | 0x7c00;
+            continue;
+        }
+        if (e <= 0) {
+            if (e < -10) {
+                out[outOffset + i] = sign;
+                continue;
+            }
+            const m = mant | 0x800000;
+            const shift = 14 - e;
+            let half = m >>> shift;
+            const rem = m & ((1 << shift) - 1);
+            const halfway = 1 << (shift - 1);
+            if (rem > halfway || (rem === halfway && (half & 1))) half++;
+            out[outOffset + i] = sign | half;
+            continue;
+        }
+        let half = (e << 10) | (mant >>> 13);
+        const rem = mant & 0x1fff;
+        if (rem > 0x1000 || (rem === 0x1000 && (half & 1))) half++;
+        out[outOffset + i] = sign | half;
+    }
+}
+
 function f32ToF16(src: Float32Array): Uint16Array {
     if (hasFloat16Array) {
         const F16 = (globalThis as any).Float16Array;
@@ -141,19 +186,41 @@ function f16ToF32(src: ArrayBufferView): Float32Array {
     return out;
 }
 
-function logitsAsF32(t: OrtType.Tensor): Float32Array {
-    if (t.type === 'float16') return f16ToF32(t.data as ArrayBufferView);
-    return t.data instanceof Float32Array ? t.data : Float32Array.from(t.data as ArrayLike<number>);
-}
-
+/**
+ * Zero-allocation argmax directly over float16 (via 65536-entry LUT) or float32 logits.
+ * Eliminates a 607 KB Float32Array allocation on every generated token.
+ */
 function argmaxLogits(t: OrtType.Tensor): number {
-    const a = logitsAsF32(t);
+    const dims = t.dims;
+    const vocab = dims.length > 0 ? dims[dims.length - 1] : 0;
+    const totalLen = (t.data as ArrayLike<number>).length;
+    const start = (dims.length === 3 && dims[1] > 1) ? (dims[1] - 1) * vocab : 0;
+    const end = vocab > 0 ? Math.min(totalLen, start + vocab) : totalLen;
+
+    if (t.type === 'float16') {
+        const raw = t.data as ArrayBufferView;
+        const u16 = raw instanceof Uint16Array
+            ? raw
+            : new Uint16Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 1);
+        let best = 0;
+        let bestVal = F16_TO_F32_TABLE[u16[start]];
+        for (let i = start + 1; i < end; i++) {
+            const v = F16_TO_F32_TABLE[u16[i]];
+            if (v > bestVal) {
+                bestVal = v;
+                best = i - start;
+            }
+        }
+        return best;
+    }
+
+    const a = t.data instanceof Float32Array ? t.data : Float32Array.from(t.data as ArrayLike<number>);
     let best = 0;
-    let bestVal = a[0];
-    for (let i = 1; i < a.length; i++) {
+    let bestVal = a[start];
+    for (let i = start + 1; i < end; i++) {
         if (a[i] > bestVal) {
             bestVal = a[i];
-            best = i;
+            best = i - start;
         }
     }
     return best;
@@ -294,24 +361,257 @@ const N_FFT = 400;
 const HOP = 160;
 const N_FREQS = N_FFT / 2 + 1; // 201
 const N_FREQ_COUNT = 201;
-let dftTablesCache: { cos: Float32Array; sin: Float32Array; window: Float32Array } | null = null;
+const MEL_BUCKET_STEP = 100; // Align mel T to multiples of conv_window (100, 200, 300) for WebGPU shader cache hits
+
+interface Fft400Tables {
+    window: Float32Array;
+    // Twiddle factors for 16x25 Cooley-Tukey: W_400^{k1 * n2}
+    tw400Re: Float32Array;
+    tw400Im: Float32Array;
+    // Twiddle factors for 5x5 Cooley-Tukey: W_25^{a * b}
+    tw25Re: Float32Array;
+    tw25Im: Float32Array;
+    // 5-point DFT constants
+    c5_1: number; s5_1: number;
+    c5_2: number; s5_2: number;
+    // Scratch buffers (reused across frames, zero GC)
+    gRe: Float32Array; // 16 * 25
+    gIm: Float32Array; // 16 * 25
+    tRe: Float32Array; // 25
+    tIm: Float32Array; // 25
+    fRe: Float32Array; // 16
+    fIm: Float32Array; // 16
+}
+
+let fft400Cache: Fft400Tables | null = null;
 let cachedFlatFilterbank: Float32Array | null = null;
 
-function getDftTables() {
-    if (dftTablesCache) return dftTablesCache;
-    const cos = new Float32Array(N_FREQS * N_FFT);
-    const sin = new Float32Array(N_FREQS * N_FFT);
-    for (let k = 0; k < N_FREQS; k++) {
-        for (let n = 0; n < N_FFT; n++) {
-            const a = (2 * Math.PI * k * n) / N_FFT;
-            cos[k * N_FFT + n] = Math.cos(a);
-            sin[k * N_FFT + n] = Math.sin(a);
+function getFft400Tables(): Fft400Tables {
+    if (fft400Cache) return fft400Cache;
+    const window = new Float32Array(N_FFT);
+    for (let n = 0; n < N_FFT; n++) {
+        window[n] = 0.5 - 0.5 * Math.cos((2 * Math.PI * n) / N_FFT); // periodic Hann
+    }
+    const tw400Re = new Float32Array(16 * 25);
+    const tw400Im = new Float32Array(16 * 25);
+    for (let k1 = 0; k1 < 16; k1++) {
+        for (let n2 = 0; n2 < 25; n2++) {
+            const a = (-2 * Math.PI * k1 * n2) / 400;
+            tw400Re[k1 * 25 + n2] = Math.cos(a);
+            tw400Im[k1 * 25 + n2] = Math.sin(a);
         }
     }
-    const window = new Float32Array(N_FFT);
-    for (let n = 0; n < N_FFT; n++) window[n] = 0.5 - 0.5 * Math.cos((2 * Math.PI * n) / N_FFT); // periodic Hann
-    dftTablesCache = { cos, sin, window };
-    return dftTablesCache;
+    const tw25Re = new Float32Array(5 * 5);
+    const tw25Im = new Float32Array(5 * 5);
+    for (let a = 0; a < 5; a++) {
+        for (let b = 0; b < 5; b++) {
+            const ang = (-2 * Math.PI * a * b) / 25;
+            tw25Re[a * 5 + b] = Math.cos(ang);
+            tw25Im[a * 5 + b] = Math.sin(ang);
+        }
+    }
+    fft400Cache = {
+        window,
+        tw400Re,
+        tw400Im,
+        tw25Re,
+        tw25Im,
+        c5_1: Math.cos((2 * Math.PI) / 5),
+        s5_1: Math.sin((2 * Math.PI) / 5),
+        c5_2: Math.cos((4 * Math.PI) / 5),
+        s5_2: Math.sin((4 * Math.PI) / 5),
+        gRe: new Float32Array(400),
+        gIm: new Float32Array(400),
+        tRe: new Float32Array(25),
+        tIm: new Float32Array(25),
+        fRe: new Float32Array(16),
+        fIm: new Float32Array(16),
+    };
+    return fft400Cache;
+}
+
+// Bit-reversal indices for 16-point radix-2 FFT
+const BITREV16 = new Uint8Array([0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]);
+const W16_RE = new Float32Array(8);
+const W16_IM = new Float32Array(8);
+for (let i = 0; i < 8; i++) {
+    const a = (-2 * Math.PI * i) / 16;
+    W16_RE[i] = Math.cos(a);
+    W16_IM[i] = Math.sin(a);
+}
+
+/**
+ * Exact 400-point Mixed-Radix Cooley-Tukey FFT (400 = 16 x (5 x 5)).
+ * Computes power[0..200] with ~12.5x fewer ops than naive O(N^2) DFT.
+ */
+function fft400Power(frame: Float32Array, power: Float32Array, tbl: Fft400Tables): void {
+    const { tw400Re, tw400Im, tw25Re, tw25Im, c5_1, s5_1, c5_2, s5_2, gRe, gIm, tRe, tIm, fRe, fIm } = tbl;
+
+    // Step 1: 25 independent 16-point radix-2 FFTs along n1 (stride 25) + W_400 twiddle
+    for (let n2 = 0; n2 < 25; n2++) {
+        for (let i = 0; i < 16; i++) {
+            fRe[i] = frame[BITREV16[i] * 25 + n2];
+            fIm[i] = 0;
+        }
+        // Stage 1 (size 2)
+        for (let i = 0; i < 16; i += 2) {
+            const a = fRe[i], b = fRe[i + 1];
+            fRe[i] = a + b;
+            fRe[i + 1] = a - b;
+        }
+        // Stage 2 (size 4)
+        for (let i = 0; i < 16; i += 4) {
+            const r0 = fRe[i], r2 = fRe[i + 2];
+            fRe[i] = r0 + r2; fRe[i + 2] = r0 - r2;
+            const r1 = fRe[i + 1], r3 = fRe[i + 3];
+            fRe[i + 1] = r1; fIm[i + 1] = -r3;
+            fRe[i + 3] = r1; fIm[i + 3] = r3;
+        }
+        // Stage 3 (size 8)
+        for (let i = 0; i < 16; i += 8) {
+            for (let j = 0; j < 4; j++) {
+                const wr = W16_RE[j << 1], wi = W16_IM[j << 1];
+                const uRe = fRe[i + j], uIm = fIm[i + j];
+                const vRe = fRe[i + j + 4], vIm = fIm[i + j + 4];
+                const tr = vRe * wr - vIm * wi;
+                const ti = vRe * wi + vIm * wr;
+                fRe[i + j] = uRe + tr; fIm[i + j] = uIm + ti;
+                fRe[i + j + 4] = uRe - tr; fIm[i + j + 4] = uIm - ti;
+            }
+        }
+        // Stage 4 (size 16) + multiply W_400^{k1 * n2}
+        for (let j = 0; j < 8; j++) {
+            const wr = W16_RE[j], wi = W16_IM[j];
+            const uRe = fRe[j], uIm = fIm[j];
+            const vRe = fRe[j + 8], vIm = fIm[j + 8];
+            const tr = vRe * wr - vIm * wi;
+            const ti = vRe * wi + vIm * wr;
+
+            const k1a = j;
+            const ra = uRe + tr, ia = uIm + ti;
+            const idxA = k1a * 25 + n2;
+            const twrA = tw400Re[idxA], twiA = tw400Im[idxA];
+            gRe[idxA] = ra * twrA - ia * twiA;
+            gIm[idxA] = ra * twiA + ia * twrA;
+
+            const k1b = j + 8;
+            const rb = uRe - tr, ib = uIm - ti;
+            const idxB = k1b * 25 + n2;
+            const twrB = tw400Re[idxB], twiB = tw400Im[idxB];
+            gRe[idxB] = rb * twrB - ib * twiB;
+            gIm[idxB] = rb * twiB + ib * twrB;
+        }
+    }
+
+    // Step 2: 16 independent 25-point FFTs (each as 5 x 5 Cooley-Tukey), writing power[k] for k <= 200
+    for (let k1 = 0; k1 < 16; k1++) {
+        const base = k1 * 25;
+        // Sub-step 2a: 5 x 5-pt DFT along n2_a (stride 5) + W_25 twiddle
+        for (let b = 0; b < 5; b++) {
+            const r0 = gRe[base + b], i0 = gIm[base + b];
+            const r1 = gRe[base + 5 + b], i1 = gIm[base + 5 + b];
+            const r2 = gRe[base + 10 + b], i2 = gIm[base + 10 + b];
+            const r3 = gRe[base + 15 + b], i3 = gIm[base + 15 + b];
+            const r4 = gRe[base + 20 + b], i4 = gIm[base + 20 + b];
+
+            const s14r = r1 + r4, d14r = r1 - r4;
+            const s14i = i1 + i4, d14i = i1 - i4;
+            const s23r = r2 + r3, d23r = r2 - r3;
+            const s23i = i2 + i3, d23i = i2 - i3;
+
+            // a = 0
+            tRe[b] = r0 + s14r + s23r;
+            tIm[b] = i0 + s14i + s23i;
+
+            // a = 1, 4
+            const m1r = r0 + c5_1 * s14r + c5_2 * s23r;
+            const m1i = i0 + c5_1 * s14i + c5_2 * s23i;
+            const p1r = s5_1 * d14i + s5_2 * d23i;
+            const p1i = -(s5_1 * d14r + s5_2 * d23r);
+            {
+                const yr = m1r + p1r, yi = m1i + p1i;
+                const twIdx = 5 + b;
+                tRe[twIdx] = yr * tw25Re[twIdx] - yi * tw25Im[twIdx];
+                tIm[twIdx] = yr * tw25Im[twIdx] + yi * tw25Re[twIdx];
+            }
+            {
+                const yr = m1r - p1r, yi = m1i - p1i;
+                const twIdx = 20 + b;
+                tRe[twIdx] = yr * tw25Re[twIdx] - yi * tw25Im[twIdx];
+                tIm[twIdx] = yr * tw25Im[twIdx] + yi * tw25Re[twIdx];
+            }
+
+            // a = 2, 3
+            const m2r = r0 + c5_2 * s14r + c5_1 * s23r;
+            const m2i = i0 + c5_2 * s14i + c5_1 * s23i;
+            const p2r = s5_2 * d14i - s5_1 * d23i;
+            const p2i = -(s5_2 * d14r - s5_1 * d23r);
+            {
+                const yr = m2r + p2r, yi = m2i + p2i;
+                const twIdx = 10 + b;
+                tRe[twIdx] = yr * tw25Re[twIdx] - yi * tw25Im[twIdx];
+                tIm[twIdx] = yr * tw25Im[twIdx] + yi * tw25Re[twIdx];
+            }
+            {
+                const yr = m2r - p2r, yi = m2i - p2i;
+                const twIdx = 15 + b;
+                tRe[twIdx] = yr * tw25Re[twIdx] - yi * tw25Im[twIdx];
+                tIm[twIdx] = yr * tw25Im[twIdx] + yi * tw25Re[twIdx];
+            }
+        }
+
+        // Sub-step 2b: 5 x 5-pt DFT along b (contiguous rows of 5) -> k2 = c*5 + a, k = k2*16 + k1
+        for (let a = 0; a < 5; a++) {
+            const row = a * 5;
+            const r0 = tRe[row], i0 = tIm[row];
+            const r1 = tRe[row + 1], i1 = tIm[row + 1];
+            const r2 = tRe[row + 2], i2 = tIm[row + 2];
+            const r3 = tRe[row + 3], i3 = tIm[row + 3];
+            const r4 = tRe[row + 4], i4 = tIm[row + 4];
+
+            const s14r = r1 + r4, d14r = r1 - r4;
+            const s14i = i1 + i4, d14i = i1 - i4;
+            const s23r = r2 + r3, d23r = r2 - r3;
+            const s23i = i2 + i3, d23i = i2 - i3;
+
+            // c = 0
+            const k0 = a * 16 + k1;
+            if (k0 < N_FREQ_COUNT) {
+                const yr = r0 + s14r + s23r, yi = i0 + s14i + s23i;
+                power[k0] = yr * yr + yi * yi;
+            }
+            // c = 1, 4
+            const m1r = r0 + c5_1 * s14r + c5_2 * s23r;
+            const m1i = i0 + c5_1 * s14i + c5_2 * s23i;
+            const p1r = s5_1 * d14i + s5_2 * d23i;
+            const p1i = -(s5_1 * d14r + s5_2 * d23r);
+            const k1c = (5 + a) * 16 + k1;
+            if (k1c < N_FREQ_COUNT) {
+                const yr = m1r + p1r, yi = m1i + p1i;
+                power[k1c] = yr * yr + yi * yi;
+            }
+            const k4c = (20 + a) * 16 + k1;
+            if (k4c < N_FREQ_COUNT) {
+                const yr = m1r - p1r, yi = m1i - p1i;
+                power[k4c] = yr * yr + yi * yi;
+            }
+            // c = 2, 3
+            const m2r = r0 + c5_2 * s14r + c5_1 * s23r;
+            const m2i = i0 + c5_2 * s14i + c5_1 * s23i;
+            const p2r = s5_2 * d14i - s5_1 * d23i;
+            const p2i = -(s5_2 * d14r - s5_1 * d23r);
+            const k2c = (10 + a) * 16 + k1;
+            if (k2c < N_FREQ_COUNT) {
+                const yr = m2r + p2r, yi = m2i + p2i;
+                power[k2c] = yr * yr + yi * yi;
+            }
+            const k3c = (15 + a) * 16 + k1;
+            if (k3c < N_FREQ_COUNT) {
+                const yr = m2r - p2r, yi = m2i - p2i;
+                power[k3c] = yr * yr + yi * yi;
+            }
+        }
+    }
 }
 
 function getFlatFilterbank(filters: MelFilterbank): Float32Array {
@@ -327,11 +627,12 @@ function getFlatFilterbank(filters: MelFilterbank): Float32Array {
     return fb;
 }
 
-export function logMel(audio: Float32Array, filters: MelFilterbank): LogMel {
+export function logMel(audio: Float32Array, filters: MelFilterbank, bucketAlign: boolean = true): LogMel {
     if (filters.n_freqs !== N_FREQS) {
         throw new Error(`mel filterbank has ${filters.n_freqs} bins, expected ${N_FREQS}`);
     }
-    const { cos, sin, window } = getDftTables();
+    const tbl = getFft400Tables();
+    const { window } = tbl;
     const nMels = filters.n_mels;
     const fb = getFlatFilterbank(filters);
 
@@ -343,27 +644,21 @@ export function logMel(audio: Float32Array, filters: MelFilterbank): LogMel {
     for (let i = 0; i < pad; i++) padded[pad + L + i] = audio[Math.max(0, L - 2 - i)] || 0;
 
     const nFrames = 1 + Math.floor((padded.length - N_FFT) / HOP);
-    const T = Math.max(1, nFrames - 1); // drop_last_frame = true
+    const actualT = Math.max(1, nFrames - 1); // drop_last_frame = true
+    // Align T to multiples of MEL_BUCKET_STEP (100, 200, 300) so WebGPU only compiles at most 3 shader shapes
+    const T = bucketAlign
+        ? Math.max(MEL_BUCKET_STEP, Math.ceil(actualT / MEL_BUCKET_STEP) * MEL_BUCKET_STEP)
+        : actualT;
 
     const out = new Float32Array(nMels * T);
     const frame = new Float32Array(N_FFT);
     const power = new Float32Array(N_FREQ_COUNT);
     let gmax = -Infinity;
 
-    for (let t = 0; t < T; t++) {
+    for (let t = 0; t < actualT; t++) {
         const off = t * HOP;
         for (let n = 0; n < N_FFT; n++) frame[n] = padded[off + n] * window[n];
-        for (let k = 0; k < N_FREQ_COUNT; k++) {
-            let re = 0;
-            let im = 0;
-            const base = k * N_FFT;
-            for (let n = 0; n < N_FFT; n++) {
-                const s = frame[n];
-                re += s * cos[base + n];
-                im -= s * sin[base + n];
-            }
-            power[k] = re * re + im * im;
-        }
+        fft400Power(frame, power, tbl);
         for (let m = 0; m < nMels; m++) {
             let sum = 0;
             const fbase = m * N_FREQ_COUNT;
@@ -376,12 +671,21 @@ export function logMel(audio: Float32Array, filters: MelFilterbank): LogMel {
 
     // Dynamic range clamp to (gmax - 8.0), scale (x + 4.0) / 4.0
     const minVal = gmax - 8.0;
-    for (let i = 0; i < out.length; i++) {
-        const clamped = out[i] < minVal ? minVal : out[i];
-        out[i] = (clamped + 4.0) / 4.0;
+    const silenceScaled = (minVal + 4.0) / 4.0;
+    for (let m = 0; m < nMels; m++) {
+        const rowBase = m * T;
+        for (let t = 0; t < actualT; t++) {
+            const v = out[rowBase + t];
+            const clamped = v < minVal ? minVal : v;
+            out[rowBase + t] = (clamped + 4.0) / 4.0;
+        }
+        // Fill padded tail frames with silence floor value
+        for (let t = actualT; t < T; t++) {
+            out[rowBase + t] = silenceScaled;
+        }
     }
 
-    return { data: out, nMels, T, actualT: T };
+    return { data: out, nMels, T, actualT };
 }
 
 // ─── Prompt Configuration & Language Prefix Mapping ────────────────────────────
@@ -677,12 +981,7 @@ class Qwen3AsrEngine {
 
             // Setup ONNX Runtime Web
             ort = await getOrt();
-            ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
-            ort.env.wasm.numThreads = 0;
-			ort.env.wasm.simd = true;
-            ort.env.webgpu.powerPreference = 'high-performance';
-            ort.env.debug = false;
-            ort.env.logLevel = 'fatal';
+            configureOrtEnv(ort);
 
             post({ type: 'progress', payload: { status: 'progress', file: 'Creating WebGPU Inference Sessions...', progress: 95 } });
 
@@ -692,6 +991,12 @@ class Qwen3AsrEngine {
                 graphOptimizationLevel: 'all' as const,
                 ...extra,
             });
+
+            const kvGpuLocations = {
+                present_keys: 'gpu-buffer' as const,
+                present_values: 'gpu-buffer' as const,
+                logits: 'cpu' as const,
+            };
 
             try {
                 {
@@ -706,20 +1011,41 @@ class Qwen3AsrEngine {
                     const decStepBuf = await readCachedBuffer(decoderStepFileName);
                     let weightsBytes: Uint8Array | null = new Uint8Array(await readCachedBuffer(weightsFileName));
 
-                    this.decoderInitSession = await ort.InferenceSession.create(
-                        decInitBuf,
-                        gpuOpts({ externalData: [{ path: weightsFileName, data: weightsBytes }] })
-                    );
-                    this.decoderStepSession = await ort.InferenceSession.create(
-                        decStepBuf,
-                        gpuOpts({ externalData: [{ path: weightsFileName, data: weightsBytes }] })
-                    );
-                    this.usingGpuBufferKv = false;
+                    try {
+                        this.decoderInitSession = await ort.InferenceSession.create(
+                            decInitBuf,
+                            gpuOpts({
+                                externalData: [{ path: weightsFileName, data: weightsBytes }],
+                                preferredOutputLocation: kvGpuLocations,
+                            })
+                        );
+                        this.decoderStepSession = await ort.InferenceSession.create(
+                            decStepBuf,
+                            gpuOpts({
+                                externalData: [{ path: weightsFileName, data: weightsBytes }],
+                                preferredOutputLocation: kvGpuLocations,
+                            })
+                        );
+                        this.usingGpuBufferKv = true;
+                    } catch (kvErr) {
+                        console.warn('[Qwen3 ASR] GPU-buffer KV cache unavailable, retrying standard WebGPU:', kvErr);
+                        try { await (this.decoderInitSession as any)?.release?.(); } catch {}
+                        try { await (this.decoderStepSession as any)?.release?.(); } catch {}
+                        this.decoderInitSession = await ort.InferenceSession.create(
+                            decInitBuf,
+                            gpuOpts({ externalData: [{ path: weightsFileName, data: weightsBytes }] })
+                        );
+                        this.decoderStepSession = await ort.InferenceSession.create(
+                            decStepBuf,
+                            gpuOpts({ externalData: [{ path: weightsFileName, data: weightsBytes }] })
+                        );
+                        this.usingGpuBufferKv = false;
+                    }
                     weightsBytes = null;
                 }
 
                 this.encoderMelType = (this.encoderSession as any).inputMetadata?.[0]?.type ?? 'float32';
-                post({ type: 'log', payload: 'WebGPU sessions created successfully.' });
+                post({ type: 'log', payload: `WebGPU sessions created successfully (GPU KV-cache: ${this.usingGpuBufferKv}).` });
             } catch (webgpuErr: any) {
                 console.warn('[Qwen3 ASR] WebGPU session creation failed, falling back to WASM:', webgpuErr);
                 await this.releaseSessions();
@@ -932,157 +1258,240 @@ class Qwen3AsrEngine {
 
         if (!ort) ort = await getOrt();
 
-        // 1. Extract Whisper-style log-mel spectrogram
-        const mel = logMel(audio, this.filters!);
-        const melData = this.encoderMelType === 'float16' ? f32ToF16(mel.data) : mel.data;
+        let melTensor: OrtType.Tensor | null = null;
+        let af: OrtType.Tensor | null = null;
+        let initEmbedsTensor: OrtType.Tensor | null = null;
+        let initPosTensor: OrtType.Tensor | null = null;
+        let initLogitsTensor: OrtType.Tensor | null = null;
+        let pastK: OrtType.Tensor | null = null;
+        let pastV: OrtType.Tensor | null = null;
 
-        // 2. Run Encoder
-        const melTensor = new ort.Tensor(this.encoderMelType as any, melData as any, [1, mel.nMels, mel.T]);
-        const encResults = await this.encoderSession!.run({ mel: melTensor });
-        const af = encResults.audio_features as OrtType.Tensor;
-        const nAudio = af.dims[1];
-        const afF32 = af.type === 'float16' ? f16ToF32(af.data as ArrayBufferView) : (af.data as Float32Array);
+        const t0 = performance.now();
 
-        if (this.abortCurrent && !isWarmup) {
-            throw new Error('ABORTED');
-        }
+        try {
+            // 1. Extract Whisper-style log-mel spectrogram (400-pt Mixed-Radix FFT + 100-frame bucket alignment)
+            const mel = logMel(audio, this.filters!, true);
+            const melData = this.encoderMelType === 'float16' ? f32ToF16(mel.data) : mel.data;
+            const tMel = performance.now();
 
-        // 3. Construct prompt tokens sequence
-        const targetLang = normalizeLangForPrefix(promptLanguage || asrLanguage, this.cfg!) || 'zh';
-        const { ids, audioStart } = buildPromptIds(nAudio, this.cfg!, targetLang);
+            // 2. Run Encoder
+            melTensor = new ort.Tensor(this.encoderMelType as any, melData as any, [1, mel.nMels, mel.T]);
+            const encResults = await this.encoderSession!.run({ mel: melTensor });
+            melTensor.dispose();
+            melTensor = null;
 
-        // 4. Build prompt embeddings (dequantize text embeddings and splice audio features)
-        const promptLen = ids.length;
-        const promptEmbeds = new Float32Array(promptLen * this.hidden);
-        for (let i = 0; i < promptLen; i++) {
-            this.embedRowInto(ids[i], promptEmbeds, i * this.hidden);
-        }
-        promptEmbeds.set(afF32.subarray(0, nAudio * this.hidden), audioStart * this.hidden);
+            af = encResults.audio_features as OrtType.Tensor;
+            const nAudio = af.dims[1];
+            const tEnc = performance.now();
 
-        // 5. Decode Deps & Input Types
-        const initInputMeta = (this.decoderInitSession as any).inputMetadata;
-        const stepInputMeta = (this.decoderStepSession as any).inputMetadata;
-        const embType = initInputMeta?.[0]?.type ?? 'float32';
-        const stepEmbType = stepInputMeta?.[0]?.type ?? embType;
-
-        const makeEmbTensor = (data: Float32Array, type: string, dims: number[]) => {
-            const tensorData = type === 'float16' ? f32ToF16(data) : data;
-            return new ort.Tensor(type as any, tensorData as any, dims);
-        };
-
-        const makePosTensor = (startPos: number, len: number) => {
-            const bigArray = new BigInt64Array(len);
-            for (let i = 0; i < len; i++) bigArray[i] = BigInt(startPos + i);
-            return new ort.Tensor('int64', bigArray, [1, len]);
-        };
-
-        // 6. Prefill step: decoder_init
-        const initEmbedsTensor = makeEmbTensor(promptEmbeds, embType, [1, promptLen, this.hidden]);
-        const initPosTensor = makePosTensor(0, promptLen);
-        const initOut = await this.decoderInitSession!.run({
-            input_embeds: initEmbedsTensor,
-            position_ids: initPosTensor,
-        });
-
-        let pastK = initOut.present_keys as OrtType.Tensor;
-        let pastV = initOut.present_values as OrtType.Tensor;
-
-        if (this.abortCurrent && !isWarmup) {
-            throw new Error('ABORTED');
-        }
-
-        const initLogitsTensor = initOut.logits as OrtType.Tensor;
-        let nextToken = argmaxLogits(initLogitsTensor);
-        const generatedIds = [nextToken];
-
-        let pos = promptLen;
-        const actualAudioTokens = audioTokenCount(mel.actualT, this.cfg!.audio_tokens);
-        const audioBoundedMax = Math.min(48, Math.max(8, Math.ceil(actualAudioTokens * 0.85) + 5));
-        const maxTokens = isWarmup ? 2 : (isFinal ? audioBoundedMax : Math.min(24, audioBoundedMax));
-        let lastEmittedCombined = this.lastFullPartial;
-
-        if (!isWarmup && !this.eos.has(nextToken)) {
-            const { textIds } = splitGenerated(generatedIds, this.cfg!);
-            if (textIds.length > 0) {
-                const firstPartial = this.decoder!.decode(textIds).trim();
-                if (firstPartial) {
-                    const formatted = shouldConvertToTraditional ? toTraditionalChinese(firstPartial) : firstPartial;
-                    const combined = prefixText + formatted;
-                    if (combined.length >= lastEmittedCombined.length && combined !== lastEmittedCombined) {
-                        lastEmittedCombined = combined;
-                        post({ type: 'transcription-partial', payload: { text: combined, stillBusy: true } });
-                    }
-                }
-            }
-        }
-
-        // 7. Autoregressive Greedy Generation Loop
-        const stepRow = new Float32Array(this.hidden);
-        const posBigArray = new BigInt64Array(1);
-
-        while ((isWarmup || !this.eos.has(nextToken)) && generatedIds.length < maxTokens) {
             if (this.abortCurrent && !isWarmup) {
                 throw new Error('ABORTED');
             }
-            const tokenToEmbed = isWarmup && this.eos.has(nextToken) ? 100 : nextToken;
-            this.embedRowInto(tokenToEmbed, stepRow, 0);
-            posBigArray[0] = BigInt(pos);
 
-            const stepEmbedsTensor = makeEmbTensor(stepRow, stepEmbType, [1, 1, this.hidden]);
-            const stepPosTensor = new ort.Tensor('int64', posBigArray, [1, 1]);
+            // 3. Construct prompt tokens sequence
+            const targetLang = normalizeLangForPrefix(promptLanguage || asrLanguage, this.cfg!) || 'zh';
+            const { ids, audioStart } = buildPromptIds(nAudio, this.cfg!, targetLang);
 
-            const stepOut = await this.decoderStepSession!.run({
-                input_embeds: stepEmbedsTensor,
-                position_ids: stepPosTensor,
-                past_keys: pastK,
-                past_values: pastV,
-            });
+            // 4. Decode Deps & Input Types
+            const initInputMeta = (this.decoderInitSession as any).inputMetadata;
+            const stepInputMeta = (this.decoderStepSession as any).inputMetadata;
+            const embType = initInputMeta?.[0]?.type ?? 'float32';
+            const stepEmbType = stepInputMeta?.[0]?.type ?? embType;
 
-            pastK = stepOut.present_keys as OrtType.Tensor;
-            pastV = stepOut.present_values as OrtType.Tensor;
-            const stepLogitsTensor = stepOut.logits as OrtType.Tensor;
-            nextToken = argmaxLogits(stepLogitsTensor);
-            generatedIds.push(nextToken);
-            pos++;
+            // 5. Build prompt embeddings directly in target precision (avoids FP16->FP32->FP16 double conversion)
+            const promptLen = ids.length;
+            const h = this.hidden;
+            const tmpRow = new Float32Array(h);
 
-            // Stop immediately if the model repeats the same token 3 times or 2-token pattern
-            const len = generatedIds.length;
-            if (!isWarmup && len >= 5) {
-                if (
-                    (generatedIds[len - 1] === generatedIds[len - 2] &&
-                     generatedIds[len - 2] === generatedIds[len - 3]) ||
-                    (len >= 6 &&
-                     generatedIds[len - 1] === generatedIds[len - 3] &&
-                     generatedIds[len - 2] === generatedIds[len - 4])
-                ) {
-                    break;
+            if (embType === 'float16') {
+                const promptEmbedsF16 = new Uint16Array(promptLen * h);
+                for (let i = 0; i < promptLen; i++) {
+                    if (i >= audioStart && i < audioStart + nAudio) continue;
+                    this.embedRowInto(ids[i], tmpRow, 0);
+                    f32ToF16Into(tmpRow, promptEmbedsF16, i * h);
                 }
+                if (af.type === 'float16') {
+                    const rawAf = af.data as ArrayBufferView;
+                    const afU16 = rawAf instanceof Uint16Array
+                        ? rawAf
+                        : new Uint16Array(rawAf.buffer, rawAf.byteOffset, rawAf.byteLength >>> 1);
+                    promptEmbedsF16.set(afU16.subarray(0, nAudio * h), audioStart * h);
+                } else {
+                    const afF16 = f32ToF16((af.data as Float32Array).subarray(0, nAudio * h));
+                    promptEmbedsF16.set(afF16, audioStart * h);
+                }
+                initEmbedsTensor = new ort.Tensor('float16' as any, promptEmbedsF16 as any, [1, promptLen, h]);
+            } else {
+                const promptEmbeds = new Float32Array(promptLen * h);
+                for (let i = 0; i < promptLen; i++) {
+                    if (i >= audioStart && i < audioStart + nAudio) continue;
+                    this.embedRowInto(ids[i], promptEmbeds, i * h);
+                }
+                const afF32 = af.type === 'float16' ? f16ToF32(af.data as ArrayBufferView) : (af.data as Float32Array);
+                promptEmbeds.set(afF32.subarray(0, nAudio * h), audioStart * h);
+                initEmbedsTensor = new ort.Tensor('float32', promptEmbeds, [1, promptLen, h]);
+            }
+            af.dispose();
+            af = null;
+
+            const initPosBig = new BigInt64Array(promptLen);
+            for (let i = 0; i < promptLen; i++) initPosBig[i] = BigInt(i);
+            initPosTensor = new ort.Tensor('int64', initPosBig, [1, promptLen]);
+
+            // 6. Prefill step: decoder_init
+            const initOut = await this.decoderInitSession!.run({
+                input_embeds: initEmbedsTensor,
+                position_ids: initPosTensor,
+            });
+            initEmbedsTensor.dispose();
+            initEmbedsTensor = null;
+            initPosTensor.dispose();
+            initPosTensor = null;
+
+            pastK = initOut.present_keys as OrtType.Tensor;
+            pastV = initOut.present_values as OrtType.Tensor;
+            initLogitsTensor = initOut.logits as OrtType.Tensor;
+            const tPrefill = performance.now();
+
+            if (this.abortCurrent && !isWarmup) {
+                throw new Error('ABORTED');
             }
 
-            // Stream every generated token live to the UI while keeping stillBusy: true
-            // so App.tsx/vad.worker.ts won't send overlapping chunks until this pass finishes!
+            let nextToken = argmaxLogits(initLogitsTensor);
+            initLogitsTensor.dispose();
+            initLogitsTensor = null;
+
+            const generatedIds = [nextToken];
+
+            let pos = promptLen;
+            const actualAudioTokens = audioTokenCount(mel.actualT, this.cfg!.audio_tokens);
+            const audioBoundedMax = Math.min(48, Math.max(8, Math.ceil(actualAudioTokens * 0.85) + 5));
+            const maxTokens = isWarmup ? 2 : (isFinal ? audioBoundedMax : Math.min(24, audioBoundedMax));
+            let lastEmittedCombined = this.lastFullPartial;
+            let lastPartialEmitTime = 0;
+
             if (!isWarmup && !this.eos.has(nextToken)) {
                 const { textIds } = splitGenerated(generatedIds, this.cfg!);
                 if (textIds.length > 0) {
-                    const partialText = this.decoder!.decode(textIds).trim();
-                    if (partialText) {
-                        const formattedPartial = shouldConvertToTraditional ? toTraditionalChinese(partialText) : partialText;
-                        const combined = prefixText + formattedPartial;
+                    const firstPartial = this.decoder!.decode(textIds).trim();
+                    if (firstPartial) {
+                        const formatted = shouldConvertToTraditional ? toTraditionalChinese(firstPartial) : firstPartial;
+                        const combined = prefixText + formatted;
                         if (combined.length >= lastEmittedCombined.length && combined !== lastEmittedCombined) {
                             lastEmittedCombined = combined;
+                            lastPartialEmitTime = performance.now();
                             post({ type: 'transcription-partial', payload: { text: combined, stillBusy: true } });
                         }
                     }
                 }
             }
+
+            // 7. Autoregressive Greedy Generation Loop (GPU-resident KV cache + zero-alloc step buffers)
+            const stepRow = tmpRow;
+            const stepRowF16 = stepEmbType === 'float16' ? new Uint16Array(h) : null;
+            const posBigArray = new BigInt64Array(1);
+
+            while ((isWarmup || !this.eos.has(nextToken)) && generatedIds.length < maxTokens) {
+                if (this.abortCurrent && !isWarmup) {
+                    throw new Error('ABORTED');
+                }
+                const tokenToEmbed = isWarmup && this.eos.has(nextToken) ? 100 : nextToken;
+                this.embedRowInto(tokenToEmbed, stepRow, 0);
+                posBigArray[0] = BigInt(pos);
+
+                let stepEmbedsTensor: OrtType.Tensor;
+                if (stepRowF16) {
+                    f32ToF16Into(stepRow, stepRowF16, 0);
+                    stepEmbedsTensor = new ort.Tensor('float16' as any, stepRowF16 as any, [1, 1, h]);
+                } else {
+                    stepEmbedsTensor = new ort.Tensor('float32', stepRow, [1, 1, h]);
+                }
+                const stepPosTensor = new ort.Tensor('int64', posBigArray, [1, 1]);
+
+                const prevK = pastK!;
+                const prevV = pastV!;
+                const stepOut = await this.decoderStepSession!.run({
+                    input_embeds: stepEmbedsTensor,
+                    position_ids: stepPosTensor,
+                    past_keys: prevK,
+                    past_values: prevV,
+                });
+
+                // Immediately dispose consumed inputs & previous KV-cache GPUBuffers
+                stepEmbedsTensor.dispose();
+                stepPosTensor.dispose();
+                prevK.dispose();
+                prevV.dispose();
+
+                pastK = stepOut.present_keys as OrtType.Tensor;
+                pastV = stepOut.present_values as OrtType.Tensor;
+                const stepLogitsTensor = stepOut.logits as OrtType.Tensor;
+                nextToken = argmaxLogits(stepLogitsTensor);
+                stepLogitsTensor.dispose();
+
+                generatedIds.push(nextToken);
+                pos++;
+
+                // Stop immediately if the model repeats the same token 3 times or 2-token pattern
+                const len = generatedIds.length;
+                if (!isWarmup && len >= 5) {
+                    if (
+                        (generatedIds[len - 1] === generatedIds[len - 2] &&
+                         generatedIds[len - 2] === generatedIds[len - 3]) ||
+                        (len >= 6 &&
+                         generatedIds[len - 1] === generatedIds[len - 3] &&
+                         generatedIds[len - 2] === generatedIds[len - 4])
+                    ) {
+                        break;
+                    }
+                }
+
+                // Throttle partial BPE decode & postMessage (every 2 tokens or 40ms) to minimize JS overhead
+                const now = performance.now();
+                if (!isWarmup && !this.eos.has(nextToken) && (len % 2 === 0 || now - lastPartialEmitTime >= 40)) {
+                    const { textIds } = splitGenerated(generatedIds, this.cfg!);
+                    if (textIds.length > 0) {
+                        const partialText = this.decoder!.decode(textIds).trim();
+                        if (partialText) {
+                            const formattedPartial = shouldConvertToTraditional ? toTraditionalChinese(partialText) : partialText;
+                            const combined = prefixText + formattedPartial;
+                            if (combined.length >= lastEmittedCombined.length && combined !== lastEmittedCombined) {
+                                lastEmittedCombined = combined;
+                                lastPartialEmitTime = now;
+                                post({ type: 'transcription-partial', payload: { text: combined, stillBusy: true } });
+                            }
+                        }
+                    }
+                }
+            }
+
+            /*const tEnd = performance.now();
+            if (!isWarmup) {
+                const decMs = tEnd - tPrefill;
+                const decTokens = Math.max(1, generatedIds.length - 1);
+                const tokPerSec = decMs > 0 ? (decTokens / (decMs / 1000)).toFixed(1) : '0.0';
+				console.log(`[Qwen3 Perf] mel=${(tMel - t0).toFixed(1)}ms enc=${(tEnc - tMel).toFixed(1)}ms(T=${mel.actualT}->${mel.T}) prefill=${(tPrefill - tEnc).toFixed(1)}ms dec=${decMs.toFixed(1)}ms (${generatedIds.length} tok, ${tokPerSec} tok/s, kvGpu=${this.usingGpuBufferKv})`);
+                post({
+                    type: 'log',
+                    payload: `[Qwen3 Perf] mel=${(tMel - t0).toFixed(1)}ms enc=${(tEnc - tMel).toFixed(1)}ms(T=${mel.actualT}->${mel.T}) prefill=${(tPrefill - tEnc).toFixed(1)}ms dec=${decMs.toFixed(1)}ms (${generatedIds.length} tok, ${tokPerSec} tok/s, kvGpu=${this.usingGpuBufferKv})`
+                });
+            }*/
+
+            if (isWarmup) return '';
+
+            // 8. Split generated tokens (cuts at <asr_text> and removes EOS)
+            const { textIds } = splitGenerated(generatedIds, this.cfg!);
+            const finalText = this.decoder!.decode(textIds).trim();
+            return shouldConvertToTraditional ? toTraditionalChinese(finalText) : finalText;
+        } finally {
+            try { pastK?.dispose(); } catch {}
+            try { pastV?.dispose(); } catch {}
+            try { melTensor?.dispose(); } catch {}
+            try { af?.dispose(); } catch {}
+            try { initEmbedsTensor?.dispose(); } catch {}
+            try { initPosTensor?.dispose(); } catch {}
+            try { initLogitsTensor?.dispose(); } catch {}
         }
-
-        if (isWarmup) return '';
-
-        // 8. Split generated tokens (cuts at <asr_text> and removes EOS)
-        const { textIds } = splitGenerated(generatedIds, this.cfg!);
-        const finalText = this.decoder!.decode(textIds).trim();
-        return shouldConvertToTraditional ? toTraditionalChinese(finalText) : finalText;
     }
 
     async unload() {

@@ -7,7 +7,7 @@ if (typeof (globalThis as any).SharedArrayBuffer === 'undefined') {
 
 import * as ocr from 'esearch-ocr';
 import { getFromDB, setInDB } from '../utils/db';
-import { getOrt } from '../utils/wasmSupport';
+import { getOrt, configureOrtEnv } from '../utils/wasmSupport';
 
 let ocrInstance: any = null;
 
@@ -155,10 +155,8 @@ self.onmessage = async (e: MessageEvent<any>) => {
 
                 const ortInstance: any = await getOrt();
                 
-                // Configure ONNX Runtime inside worker
-                ortInstance.env.wasm.numThreads = 0;
-                ortInstance.env.wasm.simd = true;
-                ortInstance.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+                // Configure ONNX Runtime inside worker (high-performance WebGPU + SIMD/COI-aware WASM)
+                configureOrtEnv(ortInstance);
                 
                 // Set OCR environment for Worker (OffscreenCanvas)
                 (ocr as any).setOCREnv({
@@ -181,8 +179,8 @@ self.onmessage = async (e: MessageEvent<any>) => {
                     },
                     ort: ortInstance,
                     ortOption: {
-						//executionProviders: ['webgpu']
-                        executionProviders: ['webgpu', 'wasm']
+                        executionProviders: ['webgpu', 'wasm'],
+                        graphOptimizationLevel: 'all',
                     }
                 });
 
@@ -226,6 +224,12 @@ self.onmessage = async (e: MessageEvent<any>) => {
             break;
             
         case 'unload':
+            if (ocrInstance) {
+                try { await ocrInstance.det?.session?.release?.(); } catch {}
+                try { await ocrInstance.rec?.session?.release?.(); } catch {}
+                try { await ocrInstance.cls?.session?.release?.(); } catch {}
+                try { await ocrInstance.release?.(); } catch {}
+            }
             ocrInstance = null;
             post('status', 'uninitialized');
             break;

@@ -57,7 +57,7 @@ plugins: [
       registerType: 'autoUpdate',
       injectRegister: 'auto',
       workbox: {
-        maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+		maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         globPatterns: ['**/*.{js,css,html,svg,png,ico}'],
         // Do NOT add 'wasm' to globPatterns. WASM files are large and should be lazy-loaded
         // and cached by the browser's HTTP cache, not precached by the service worker.
@@ -98,6 +98,20 @@ plugins: [
               expiration: {
                 maxEntries: 1,
                 maxAgeSeconds: 60 * 60 * 24 * 30 // 30 days
+              },
+              cacheableResponse: {
+                statuses: [0, 200]
+              },
+            }
+          },
+          {
+            urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/npm\/onnxruntime-web@.*\/dist\/.*/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'ort-wasm-cdn-cache',
+              expiration: {
+                maxEntries: 12,
+                maxAgeSeconds: 60 * 60 * 24 * 365 // 365 days
               },
               cacheableResponse: {
                 statuses: [0, 200]
