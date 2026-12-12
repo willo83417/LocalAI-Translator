@@ -1,6 +1,7 @@
 import { pipeline, env, TextStreamer, StoppingCriteria, StoppingCriteriaList } from '@huggingface/transformers';
 import { toTraditionalChinese, isTraditionalChinese } from '../utils/chineseConverter';
 import { configureTransformersWasm } from '../utils/wasmSupport';
+import { hasSpeechEnergy } from './workerUtils';
 
 // --- Environment Configuration ---
 env.backends.onnx.executionProviders = ['webgpu', 'wasm'];
@@ -49,31 +50,11 @@ class InterruptableStoppingCriteria extends StoppingCriteria {
 
 const isMobileDevice = /Android|iPhone|iPad|iPod/i.test(self.navigator?.userAgent || '');
 
-/**
- * Checks whether the newly added audio slice [startIdx .. audio.length) contains
- * actual speech energy (RMS > 0.008 in any 50ms window).
- */
-function hasSpeechEnergy(audio: Float32Array, startIdx: number): boolean {
-    const start = Math.max(0, startIdx);
-    if (audio.length - start < 1600) return false;
-    const win = 800; // 50ms at 16kHz
-    const thresholdSq = 0.008 * 0.008 * win;
-    for (let pos = start; pos + win <= audio.length; pos += win) {
-        let sumSq = 0;
-        for (let k = pos; k < pos + win; k++) {
-            const s = audio[k];
-            sumSq += s * s;
-        }
-        if (sumSq > thresholdSq) return true;
-    }
-    return false;
-}
-
 class Transcriber {
     private transcriber: any = null;
     private loading: boolean = false;
     private currentModelId: string | null = null;
-    private currentQuantization: any = null;
+    private currentQuantizationKey: string | null = null;
     private processingQueue: Array<{ audioData: Float32Array, asrLanguage: string, promptLanguage: string, isFinal: boolean }> = [];
     private isProcessing: boolean = false;
     private abortCurrent: boolean = false;
@@ -84,34 +65,39 @@ class Transcriber {
     private lastTranscribedSampleCount: number = 0;
     private lastInterimText: string = '';
     private stoppingCriteria: InterruptableStoppingCriteria;
+    private stoppingCriteriaList: StoppingCriteriaList;
 
     constructor() {
         this.stoppingCriteria = new InterruptableStoppingCriteria();
+        this.stoppingCriteriaList = new StoppingCriteriaList();
+        this.stoppingCriteriaList.push(this.stoppingCriteria);
     }
 
     async load(payload: { modelId: string, quantization: any }) {
         const { modelId, quantization } = payload;
-        
+        const quantizationKey = JSON.stringify(quantization);
+
         if (this.loading) {
             post({ type: 'log', payload: `Already loading model: ${this.currentModelId}` });
             return;
         }
 
-        if (this.transcriber && this.currentModelId === modelId) {
+        if (this.transcriber && this.currentModelId === modelId && this.currentQuantizationKey === quantizationKey) {
             post({ type: 'log', payload: `Model ${modelId} is already loaded.` });
             post({ type: 'loaded', payload: true });
             return;
         }
 
+        const previousModelId = this.currentModelId;
         this.loading = true;
         this.currentModelId = modelId;
-        this.currentQuantization = quantization;
-        post({ type: 'log', payload: `Initializing pipeline for model: ${modelId} with quantization: ${JSON.stringify(quantization)}` });
+        this.currentQuantizationKey = quantizationKey;
+        post({ type: 'log', payload: `Initializing pipeline for model: ${modelId} with quantization: ${quantizationKey}` });
 
         try {
             // Dispose previous transcriber if it exists to free memory
             if (this.transcriber) {
-                post({ type: 'log', payload: `Disposing previous model: ${this.currentModelId}`});
+                post({ type: 'log', payload: `Disposing previous model: ${previousModelId}` });
                 await this.transcriber.dispose();
                 this.transcriber = null;
             }
@@ -287,7 +273,7 @@ class Transcriber {
                 temperature: 0.0, // Greedy decoding produces deterministic results and drastically suppresses hallucinations
                 repetition_penalty: 1.2, // Penalize repeating loops on incomplete audio
                 condition_on_previous_text: false, // Prevents partial hallucinations from conditioning subsequent output
-                stopping_criteria: new StoppingCriteriaList([this.stoppingCriteria]),
+                stopping_criteria: this.stoppingCriteriaList,
                 streamer,
                 max_new_tokens: (isFinal || this.upgradeCurrentToFinal) ? 128 : 48,
             };
@@ -304,8 +290,13 @@ class Transcriber {
                 const promptText = PROMPT_MAP[promptLanguage];
                 if (promptText) {
                     post({ type: 'log', payload: `Applying prompt for ${promptLanguage}: "${promptText}"` });
-                    const { input_ids } = await this.transcriber.tokenizer(promptText);
-                    generationOptions.prompt_ids = input_ids.data.slice(0, -1);
+                    const tokenized = await this.transcriber.tokenizer(promptText);
+                    try {
+                        generationOptions.prompt_ids = tokenized.input_ids.data.slice(0, -1);
+                    } finally {
+                        tokenized?.input_ids?.dispose?.();
+                        tokenized?.attention_mask?.dispose?.();
+                    }
                 }
             }
 
@@ -336,13 +327,8 @@ class Transcriber {
             post({ type: 'log', payload: 'Transcription completed successfully.' });
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
-            if (errorMessage === 'ABORTED') {
-                this.wasJustAborted = true;
-                post({ type: 'log', payload: 'Transcription aborted for newer request.' });
-            } else {
-                console.error('ASR Transcription Error:', error);
-                post({ type: 'error', payload: `Transcription error: ${errorMessage}` });
-            }
+            console.error('ASR Transcription Error:', error);
+            post({ type: 'error', payload: `Transcription error: ${errorMessage}` });
         } finally {
             this.isProcessing = false;
             this.abortCurrent = false;
@@ -361,11 +347,13 @@ class Transcriber {
         }
 
         post({ type: 'log', payload: `Unloading model: ${this.currentModelId}` });
+        this.processingQueue = [];
         try {
             // Explicitly call dispose() to free up memory (including WebGPU/WebGL resources).
             await this.transcriber.dispose();
             this.transcriber = null;
             this.currentModelId = null;
+            this.currentQuantizationKey = null;
             this.lastTranscribedSampleCount = 0;
             this.lastInterimText = '';
             post({ type: 'unloaded', payload: true });

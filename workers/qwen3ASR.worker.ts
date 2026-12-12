@@ -1,19 +1,13 @@
-// Polyfill SharedArrayBuffer if not defined in worker scope
-if (typeof (globalThis as any).SharedArrayBuffer === 'undefined') {
-    (globalThis as any).SharedArrayBuffer = ArrayBuffer;
-}
+import { ensureSharedArrayBufferPolyfill, hasSpeechEnergy, trimTrailingSilence } from './workerUtils';
+
+ensureSharedArrayBufferPolyfill();
 
 import type * as OrtType from 'onnxruntime-web/webgpu';
 import { toTraditionalChinese, isTraditionalChinese } from '../utils/chineseConverter';
 import { getOrt, configureOrtEnv } from '../utils/wasmSupport';
 
 let ort: typeof OrtType;
-
-const PROMPT_MAP: Record<string, string> = {
-    'zh-TW': '請使用(zh-Hant)繁體中文輸出。',
-    'zh-HK': '請使用(zh-Hant-HK)香港繁體中文輸出。',
-    'zh-Hans': '请使用(zh-Hans)简体中文输出。'
-};
+const IS_MOBILE = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 
 interface WorkerMessage {
     type: 'load' | 'transcribe' | 'unload' | 'cancel';
@@ -35,7 +29,6 @@ const FILE_SIZES: Record<string, number> = {
     'prompt_config.json': 2578,
     'mel_filters.json': 132427,
     'tokenizer.json': 11429377,
-    'tokenizer_config.json': 12488,
     'embed_scales.f32.bin': 607744,
     'embed_tokens.int8.bin': 155582464,
     // q4f16 files
@@ -76,47 +69,6 @@ const F16_TO_F32_TABLE = (() => {
     }
     return tbl;
 })();
-
-function f32ToF16Fallback(src: Float32Array): Uint16Array {
-    const out = new Uint16Array(src.length);
-    const f32 = new Float32Array(1);
-    const u32 = new Uint32Array(f32.buffer);
-    for (let i = 0; i < src.length; i++) {
-        f32[0] = src[i];
-        const x = u32[0];
-        const sign = (x >>> 16) & 0x8000;
-        const exp = (x >>> 23) & 0xff;
-        const mant = x & 0x7fffff;
-        if (exp === 0xff) {
-            out[i] = sign | 0x7c00 | (mant ? 0x200 : 0);
-            continue;
-        }
-        const e = exp - 112; // rebias 127 -> 15
-        if (e >= 0x1f) {
-            out[i] = sign | 0x7c00;
-            continue;
-        }
-        if (e <= 0) {
-            if (e < -10) {
-                out[i] = sign;
-                continue;
-            }
-            const m = mant | 0x800000;
-            const shift = 14 - e;
-            let half = m >>> shift;
-            const rem = m & ((1 << shift) - 1);
-            const halfway = 1 << (shift - 1);
-            if (rem > halfway || (rem === halfway && (half & 1))) half++;
-            out[i] = sign | half;
-            continue;
-        }
-        let half = (e << 10) | (mant >>> 13);
-        const rem = mant & 0x1fff;
-        if (rem > 0x1000 || (rem === 0x1000 && (half & 1))) half++;
-        out[i] = sign | half;
-    }
-    return out;
-}
 
 function f32ToF16Into(src: Float32Array, out: Uint16Array, outOffset: number = 0): void {
     if (hasFloat16Array) {
@@ -168,7 +120,9 @@ function f32ToF16(src: Float32Array): Uint16Array {
         const F16 = (globalThis as any).Float16Array;
         return new Uint16Array(new F16(src).buffer);
     }
-    return f32ToF16Fallback(src);
+    const out = new Uint16Array(src.length);
+    f32ToF16Into(src, out, 0);
+    return out;
 }
 
 function f16ToF32(src: ArrayBufferView): Float32Array {
@@ -224,44 +178,6 @@ function argmaxLogits(t: OrtType.Tensor): number {
         }
     }
     return best;
-}
-
-// Check if an audio slice contains actual speech energy (prevents re-running LLM 3x during 1.35s VAD silence hangover!)
-function hasSpeechEnergy(samples: Float32Array, threshold: number = 0.007): boolean {
-    if (samples.length < 400) return false;
-    const win = 800; // 50ms window at 16kHz
-    for (let start = 0; start < samples.length; start += win) {
-        const end = Math.min(samples.length, start + win);
-        let sumSq = 0;
-        for (let i = start; i < end; i++) {
-            const v = samples[i];
-            sumSq += v * v;
-        }
-        if (Math.sqrt(sumSq / (end - start)) >= threshold) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Trim trailing silence beyond 0.2s (3200 samples) so Encoder & Decoder never waste cycles on VAD hangover silence
-function trimTrailingSilence(samples: Float32Array, threshold: number = 0.006): Float32Array {
-    const win = 800; // 50ms
-    let lastActiveEnd = samples.length;
-    while (lastActiveEnd > 4800) {
-        const start = Math.max(0, lastActiveEnd - win);
-        let sumSq = 0;
-        for (let i = start; i < lastActiveEnd; i++) {
-            const v = samples[i];
-            sumSq += v * v;
-        }
-        if (Math.sqrt(sumSq / (lastActiveEnd - start)) >= threshold) {
-            break;
-        }
-        lastActiveEnd = start;
-    }
-    const paddedEnd = Math.min(samples.length, lastActiveEnd + 3200); // keep 0.2s trailing padding
-    return paddedEnd < samples.length ? samples.subarray(0, paddedEnd) : samples;
 }
 
 // ─── Minimal Byte-Level BPE Decoder (Matching Sokuji) ───────────────────────────
@@ -799,14 +715,12 @@ class Qwen3AsrEngine {
     private committedSampleOffset = 0;
     private committedText = '';
     private lastTranscribedLength = 0;
-    private lastSegmentPartial = '';
     private lastFullPartial = '';
 
     private resetStreamState() {
         this.committedSampleOffset = 0;
         this.committedText = '';
         this.lastTranscribedLength = 0;
-        this.lastSegmentPartial = '';
         this.lastFullPartial = '';
         this.currentAudioLength = 0;
     }
@@ -873,7 +787,6 @@ class Qwen3AsrEngine {
                 'prompt_config.json',
                 'mel_filters.json',
                 'tokenizer.json',
-                'tokenizer_config.json',
                 'embed_scales.f32.bin',
                 'embed_tokens.int8.bin',
                 encoderFileName,
@@ -935,13 +848,9 @@ class Qwen3AsrEngine {
                             }
                         }
 
-                        const totalBuf = new Uint8Array(fileDownloaded);
-                        let offset = 0;
-                        for (const chunk of chunks) {
-                            totalBuf.set(chunk, offset);
-                            offset += chunk.length;
-                        }
-                        await cache.put(url, new Response(totalBuf.buffer));
+                        const blob = new Blob(chunks as BlobPart[]);
+                        chunks.length = 0;
+                        await cache.put(url, new Response(blob));
                         downloadedOverall += fileDownloaded;
                     }
                 }
@@ -1146,11 +1055,10 @@ class Qwen3AsrEngine {
                 this.currentAudioLength = audio.length;
             }
 
-            const isMobile = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
             const newAudioSlice = audio.subarray(this.lastTranscribedLength);
-            const hasNewSpeech = hasSpeechEnergy(newAudioSlice);
+            const hasNewSpeech = hasSpeechEnergy(newAudioSlice, 0, 0.007);
             // Desktop: 0.4s (6400 samples) for ultra-responsive streaming; Mobile: 1.0s (16000 samples) to avoid saturating mobile GPU
-            const minNewInterimSamples = isMobile ? 16000 : 6400;
+            const minNewInterimSamples = IS_MOBILE ? 16000 : 6400;
 
             if (!isFinal) {
                 if (audio.length < 8000 || (this.lastFullPartial && (newAudioSlice.length < minNewInterimSamples || !hasNewSpeech))) {
@@ -1191,7 +1099,7 @@ class Qwen3AsrEngine {
                 activeSlice = audio.subarray(this.committedSampleOffset);
             }
 
-            const trimmedActiveSlice = trimTrailingSilence(activeSlice);
+            const trimmedActiveSlice = trimTrailingSilence(activeSlice, 16000, 0.006, 0.2);
             const segmentText = await this.runSingleSegmentInference(
                 trimmedActiveSlice,
                 asrLanguage,
@@ -1202,7 +1110,6 @@ class Qwen3AsrEngine {
             );
 
             this.lastTranscribedLength = audio.length;
-            this.lastSegmentPartial = segmentText;
             const combinedText = (this.committedText + segmentText).trim();
             this.lastFullPartial = combinedText;
 
@@ -1213,7 +1120,6 @@ class Qwen3AsrEngine {
                 if (activeSlice.length >= SEGMENT_COMMIT_SAMPLES && segmentText.trim().length > 0) {
                     this.committedSampleOffset = audio.length - 2400; // keep 0.15s overlap
                     this.committedText = combinedText;
-                    this.lastSegmentPartial = '';
                 }
                 // Release isAsrBusy in App.tsx now that the interim chunk is completely done
                 post({ type: 'transcription-partial', payload: combinedText });
@@ -1265,6 +1171,9 @@ class Qwen3AsrEngine {
         let initLogitsTensor: OrtType.Tensor | null = null;
         let pastK: OrtType.Tensor | null = null;
         let pastV: OrtType.Tensor | null = null;
+        let stepEmbedsTensor: OrtType.Tensor | null = null;
+        let stepPosTensor: OrtType.Tensor | null = null;
+        let stepLogitsTensor: OrtType.Tensor | null = null;
 
         const t0 = performance.now();
 
@@ -1390,6 +1299,10 @@ class Qwen3AsrEngine {
             const stepRow = tmpRow;
             const stepRowF16 = stepEmbType === 'float16' ? new Uint16Array(h) : null;
             const posBigArray = new BigInt64Array(1);
+            stepEmbedsTensor = stepRowF16
+                ? new ort.Tensor('float16' as any, stepRowF16 as any, [1, 1, h])
+                : new ort.Tensor('float32', stepRow, [1, 1, h]);
+            stepPosTensor = new ort.Tensor('int64', posBigArray, [1, 1]);
 
             while ((isWarmup || !this.eos.has(nextToken)) && generatedIds.length < maxTokens) {
                 if (this.abortCurrent && !isWarmup) {
@@ -1397,16 +1310,10 @@ class Qwen3AsrEngine {
                 }
                 const tokenToEmbed = isWarmup && this.eos.has(nextToken) ? 100 : nextToken;
                 this.embedRowInto(tokenToEmbed, stepRow, 0);
-                posBigArray[0] = BigInt(pos);
-
-                let stepEmbedsTensor: OrtType.Tensor;
                 if (stepRowF16) {
                     f32ToF16Into(stepRow, stepRowF16, 0);
-                    stepEmbedsTensor = new ort.Tensor('float16' as any, stepRowF16 as any, [1, 1, h]);
-                } else {
-                    stepEmbedsTensor = new ort.Tensor('float32', stepRow, [1, 1, h]);
                 }
-                const stepPosTensor = new ort.Tensor('int64', posBigArray, [1, 1]);
+                posBigArray[0] = BigInt(pos);
 
                 const prevK = pastK!;
                 const prevV = pastV!;
@@ -1417,17 +1324,16 @@ class Qwen3AsrEngine {
                     past_values: prevV,
                 });
 
-                // Immediately dispose consumed inputs & previous KV-cache GPUBuffers
-                stepEmbedsTensor.dispose();
-                stepPosTensor.dispose();
+                // Immediately dispose previous KV-cache GPUBuffers
                 prevK.dispose();
                 prevV.dispose();
 
                 pastK = stepOut.present_keys as OrtType.Tensor;
                 pastV = stepOut.present_values as OrtType.Tensor;
-                const stepLogitsTensor = stepOut.logits as OrtType.Tensor;
+                stepLogitsTensor = stepOut.logits as OrtType.Tensor;
                 nextToken = argmaxLogits(stepLogitsTensor);
                 stepLogitsTensor.dispose();
+                stepLogitsTensor = null;
 
                 generatedIds.push(nextToken);
                 pos++;
@@ -1475,9 +1381,9 @@ class Qwen3AsrEngine {
                     type: 'log',
                     payload: `[Qwen3 Perf] mel=${(tMel - t0).toFixed(1)}ms enc=${(tEnc - tMel).toFixed(1)}ms(T=${mel.actualT}->${mel.T}) prefill=${(tPrefill - tEnc).toFixed(1)}ms dec=${decMs.toFixed(1)}ms (${generatedIds.length} tok, ${tokPerSec} tok/s, kvGpu=${this.usingGpuBufferKv})`
                 });
-            }*/
+            }
 
-            if (isWarmup) return '';
+            if (isWarmup) return '';*/
 
             // 8. Split generated tokens (cuts at <asr_text> and removes EOS)
             const { textIds } = splitGenerated(generatedIds, this.cfg!);
@@ -1491,10 +1397,15 @@ class Qwen3AsrEngine {
             try { initEmbedsTensor?.dispose(); } catch {}
             try { initPosTensor?.dispose(); } catch {}
             try { initLogitsTensor?.dispose(); } catch {}
+            try { stepEmbedsTensor?.dispose(); } catch {}
+            try { stepPosTensor?.dispose(); } catch {}
+            try { stepLogitsTensor?.dispose(); } catch {}
         }
     }
 
     async unload() {
+        this.processingQueue = [];
+        this.resetStreamState();
         await this.releaseSessions();
         this.decoder = null;
         this.filters = null;
@@ -1503,6 +1414,8 @@ class Qwen3AsrEngine {
         this.embScales = null;
         this.embF16 = null;
         this.embF32 = null;
+        fft400Cache = null;
+        cachedFlatFilterbank = null;
         post({ type: 'unloaded', payload: true });
     }
 }

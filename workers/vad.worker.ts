@@ -16,11 +16,17 @@ let hasStreamCallback = false;
 const MAX_SAMPLES = 16000 * 35;
 let sampleBuffer = new Float32Array(MAX_SAMPLES);
 let totalSamples = 0;
-let speechStartOffset = 0;
 let lastStreamedLength = 0;
 let lastSpeechSampleCount = 0;
 let hasDetectedSpeech = false;
 let framesSinceLastStream = 0;
+
+function resetSampleBufferCapacity() {
+    totalSamples = 0;
+    if (sampleBuffer.length > MAX_SAMPLES) {
+        sampleBuffer = new Float32Array(MAX_SAMPLES);
+    }
+}
 
 async function ensureVadInitialized(isMobileDevice: boolean) {
     const targetSilence = isMobileDevice ? 1.15 : 1.35;
@@ -127,8 +133,7 @@ self.onmessage = async (e: MessageEvent) => {
 
             await ensureVadInitialized(Boolean(isMobileDevice));
 
-            totalSamples = 0;
-            speechStartOffset = 0;
+            resetSampleBufferCapacity();
             lastStreamedLength = 0;
             lastSpeechSampleCount = 0;
             hasDetectedSpeech = false;
@@ -166,12 +171,25 @@ self.onmessage = async (e: MessageEvent) => {
                 audioPort = null;
             }
             const finalSamples = getActiveAudioSlice();
-            totalSamples = 0;
-            speechStartOffset = 0;
+            resetSampleBufferCapacity();
             (self as any).postMessage(
                 { type: 'stopped', samples: finalSamples },
                 [finalSamples.buffer]
             );
+            break;
+        }
+        case 'unload': {
+            isRecording = false;
+            if (audioPort) {
+                try { audioPort.onmessage = null; audioPort.close(); } catch {}
+                audioPort = null;
+            }
+            if (vadInstance) {
+                try { vadInstance.free?.(); } catch {}
+                vadInstance = null;
+            }
+            cachedWasmBuffer = null;
+            resetSampleBufferCapacity();
             break;
         }
         default:

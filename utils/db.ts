@@ -5,6 +5,20 @@ const isOPFSSupported = typeof navigator !== 'undefined' && 'storage' in navigat
 
 const getCacheFileKey = (key: string) => `ocr_${key}`;
 
+let ocrCacheDirPromise: Promise<FileSystemDirectoryHandle> | null = null;
+function getOcrCacheDir(): Promise<FileSystemDirectoryHandle> {
+    if (!ocrCacheDirPromise) {
+        ocrCacheDirPromise = navigator.storage
+            .getDirectory()
+            .then((root) => root.getDirectoryHandle('ocr_cache', { create: true }))
+            .catch((err) => {
+                ocrCacheDirPromise = null;
+                throw err;
+            });
+    }
+    return ocrCacheDirPromise;
+}
+
 async function getCacheAPI() {
     return caches.open(OCR_CACHE_NAME);
 }
@@ -13,9 +27,8 @@ async function getCacheAPI() {
 export const getFromDB = async <T>(key: string): Promise<T | undefined> => {
     try {
         if (isOPFSSupported) {
-             const root = await navigator.storage.getDirectory();
              try {
-                 const cacheDir = await root.getDirectoryHandle('ocr_cache', { create: true });
+                 const cacheDir = await getOcrCacheDir();
                  const fileHandle = await cacheDir.getFileHandle(getCacheFileKey(key));
                  const file = await fileHandle.getFile();
                  if (key.startsWith('dict')) {
@@ -46,32 +59,39 @@ export const getFromDB = async <T>(key: string): Promise<T | undefined> => {
 export const setInDB = async (key: string, value: any): Promise<void> => {
      try {
          if (isOPFSSupported) {
-              const root = await navigator.storage.getDirectory();
-              const cacheDir = await root.getDirectoryHandle('ocr_cache', { create: true });
+              const cacheDir = await getOcrCacheDir();
               const fileHandle = await cacheDir.getFileHandle(getCacheFileKey(key), { create: true });
               
               if (typeof self !== 'undefined' && typeof (fileHandle as any).createSyncAccessHandle === 'function') {
                   const accessHandle = await (fileHandle as any).createSyncAccessHandle();
-                  let bufferData: Uint8Array;
-                  if (typeof value === 'string') {
-                       bufferData = new TextEncoder().encode(value);
-                  } else if (value instanceof ArrayBuffer) {
-                       bufferData = new Uint8Array(value);
-                  } else {
-                       bufferData = new Uint8Array(value);
+                  try {
+                      let bufferData: Uint8Array;
+                      if (typeof value === 'string') {
+                           bufferData = new TextEncoder().encode(value);
+                      } else if (value instanceof ArrayBuffer) {
+                           bufferData = new Uint8Array(value);
+                      } else {
+                           bufferData = new Uint8Array(value);
+                      }
+                      accessHandle.truncate(0);
+                      accessHandle.write(bufferData, { at: 0 });
+                      accessHandle.flush();
+                  } finally {
+                      accessHandle.close();
                   }
-                  accessHandle.truncate(0);
-                  accessHandle.write(bufferData, { at: 0 });
-                  accessHandle.flush();
-                  accessHandle.close();
               } else {
                   const writable = await (fileHandle as any).createWritable();
-                  if (typeof value === 'string') {
-                       await writable.write(new Blob([value], { type: 'text/plain' }));
-                  } else {
-                       await writable.write(value);
+                  try {
+                      if (typeof value === 'string') {
+                           await writable.write(new Blob([value], { type: 'text/plain' }));
+                      } else {
+                           await writable.write(value);
+                      }
+                      await writable.close();
+                  } catch (writeErr) {
+                      await writable.abort?.().catch(() => {});
+                      throw writeErr;
                   }
-                  await writable.close();
               }
          } else {
              const cache = await getCacheAPI();
@@ -98,9 +118,8 @@ export const deleteOcrModelCache = async (modelKey: string): Promise<void> => {
     
     try {
         if (isOPFSSupported) {
-            const root = await navigator.storage.getDirectory();
             try {
-                const cacheDir = await root.getDirectoryHandle('ocr_cache');
+                const cacheDir = await getOcrCacheDir();
                 for (const k of keysToDelete) {
                     try {
                         await cacheDir.removeEntry(getCacheFileKey(k));

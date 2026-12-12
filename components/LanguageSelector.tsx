@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Language } from '../types';
 
@@ -21,6 +21,7 @@ const LanguageSelector: React.FC<LanguageSelectorProps> = ({ selectedLang, setSe
     }, [selectedLang, t]);
 
     useEffect(() => {
+        if (!isOpen) return;
         const handleClickOutside = (event: MouseEvent) => {
             if (wrapperRef.current && !wrapperRef.current.contains(event.target as Node)) {
                 setIsOpen(false);
@@ -31,7 +32,7 @@ const LanguageSelector: React.FC<LanguageSelectorProps> = ({ selectedLang, setSe
         return () => {
             document.removeEventListener('mousedown', handleClickOutside);
         };
-    }, [selectedLang, t]);
+    }, [isOpen, selectedLang, t]);
 
     const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         setInputValue(e.target.value);
@@ -49,9 +50,11 @@ const LanguageSelector: React.FC<LanguageSelectorProps> = ({ selectedLang, setSe
         setIsOpen(false);
     };
 
-    const filteredLanguages = languages.filter(lang => 
-        t(lang.name).toLowerCase().includes(inputValue.toLowerCase())
-    );
+    const filteredLanguages = useMemo(() => {
+        if (!isOpen) return [];
+        const query = inputValue.toLowerCase();
+        return languages.filter(lang => t(lang.name).toLowerCase().includes(query));
+    }, [isOpen, languages, inputValue, t]);
 
     return (
         <div className="relative flex items-center" ref={wrapperRef}>

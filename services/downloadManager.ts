@@ -71,7 +71,7 @@ class DownloadManager {
             },
         });
 
-        this.isOpfsSupported = 'getDirectory' in navigator.storage;
+        this.isOpfsSupported = typeof navigator !== 'undefined' && 'storage' in navigator && 'getDirectory' in navigator.storage;
         this.opfsRootPromise = this.isOpfsSupported ? navigator.storage.getDirectory().catch(err => {
             console.error("Failed to get OPFS root directory:", err);
             return null;
@@ -172,6 +172,7 @@ class DownloadManager {
 
             // 2. 透過 Hugging Face Tree API 獲取遠端結構，確保所有配置與模板 (chat_template.jinja, processor_config.json 等)
             const authHeaders: Record<string, string> = hfApiKey ? { Authorization: `Bearer ${hfApiKey}` } : {};
+            const knownSizes = new Map<string, number>();
 
             try {
                 const rootRes = await fetch(`https://huggingface.co/api/models/${modelName}/tree/main`, { 
@@ -181,6 +182,8 @@ class DownloadManager {
                 if (rootRes.ok) {
                     const rootFiles = await rootRes.json();
                     for (const f of rootFiles) {
+                        const fileSize = Number(f.lfs?.size ?? f.size ?? 0);
+                        if (fileSize > 0) knownSizes.set(f.path, fileSize);
                         // 包含 json, jinja, txt 等元資料檔案
                         if (f.path.endsWith('.json') || f.path.endsWith('.jinja') || f.path.endsWith('.txt')) {
                             targetFiles.add(f.path);
@@ -197,9 +200,12 @@ class DownloadManager {
                     const onnxFiles = await onnxRes.json();
                     const dtypes = typeof resolvedDtype === 'string' ? [resolvedDtype] : Object.values(resolvedDtype);
                     for (const f of onnxFiles) {
-                        const matchesDtype = dtypes.some(dt => f.path.includes(`_${dt}.onnx`) || f.path.includes(`_${dt}.onnx_data`));
+                        const normalizedPath = f.path.startsWith('onnx/') ? f.path : `onnx/${f.path}`;
+                        const fileSize = Number(f.lfs?.size ?? f.size ?? 0);
+                        if (fileSize > 0) knownSizes.set(normalizedPath, fileSize);
+                        const matchesDtype = dtypes.some(dt => normalizedPath.includes(`_${dt}.onnx`) || normalizedPath.includes(`_${dt}.onnx_data`));
                         if (matchesDtype) {
-                            targetFiles.add(`onnx/${f.path}`);
+                            targetFiles.add(normalizedPath);
                         }
                     }
                 }
@@ -223,37 +229,42 @@ class DownloadManager {
 
             const cache = await caches.open('transformers-cache');
             const fileList = Array.from(targetFiles);
-            const fileEntries: { url: string; size: number; cached: boolean }[] = [];
 
-            // 4. 解析各檔案大小與快取狀態
-            for (const filePath of fileList) {
-                const url = `https://huggingface.co/${modelName}/resolve/main/${filePath}`;
+            // 4. 並發解析各檔案大小與快取狀態（優先複用 HF Tree API 已知大小，減少重複 HEAD 請求）
+            const resolvedEntries = await Promise.all(
+                fileList.map(async (filePath): Promise<{ url: string; size: number; cached: boolean } | null> => {
+                    const url = `https://huggingface.co/${modelName}/resolve/main/${filePath}`;
 
-                // 檢查快取
-                const cachedRes = await cache.match(url);
-                if (cachedRes) {
-                    const cachedLength = parseInt(cachedRes.headers.get('content-length') || '0', 10);
-                    if (cachedLength > 0) {
-                        fileEntries.push({ url, size: cachedLength, cached: true });
-                        continue;
+                    const cachedRes = await cache.match(url);
+                    if (cachedRes) {
+                        const cachedLength = parseInt(cachedRes.headers.get('content-length') || '0', 10) || (knownSizes.get(filePath) ?? 0);
+                        if (cachedLength > 0) {
+                            return { url, size: cachedLength, cached: true };
+                        }
                     }
-                }
 
-                // 檢查遠端是否存在以及大小 (HEAD request)
-                try {
-                    const headRes = await fetch(url, { 
-                        method: 'HEAD', 
-                        headers: authHeaders, 
-                        signal: controller.signal 
-                    });
-                    if (headRes.ok) {
-                        const size = parseInt(headRes.headers.get('content-length') || '0', 10);
-                        fileEntries.push({ url, size, cached: false });
+                    const treeSize = knownSizes.get(filePath);
+                    if (treeSize && treeSize > 0) {
+                        return { url, size: treeSize, cached: false };
                     }
-                } catch {
-                    // 若 HEAD 失敗或不存在，略過此候選檔案
-                }
-            }
+
+                    try {
+                        const headRes = await fetch(url, { 
+                            method: 'HEAD', 
+                            headers: authHeaders, 
+                            signal: controller.signal 
+                        });
+                        if (headRes.ok) {
+                            const size = parseInt(headRes.headers.get('content-length') || '0', 10);
+                            return { url, size, cached: false };
+                        }
+                    } catch {
+                        // 若 HEAD 失敗或不存在，略過此候選檔案
+                    }
+                    return null;
+                })
+            );
+            const fileEntries = resolvedEntries.filter((e): e is { url: string; size: number; cached: boolean } => e !== null);
 
             let grandTotal = fileEntries.reduce((sum, item) => sum + item.size, 0);
             let grandDownloaded = fileEntries.filter(i => i.cached).reduce((sum, item) => sum + item.size, 0);
@@ -269,6 +280,7 @@ class DownloadManager {
                 status: 'downloading' 
             });
 
+            let lastProgressEmit = 0;
             // 5. 進行下載並存入 Cache API (包含 content-length header)
             for (const fileEntry of fileEntries) {
                 if (fileEntry.cached) continue;
@@ -292,21 +304,32 @@ class DownloadManager {
 
                 const stream = new ReadableStream({
                     async start(ctrl) {
-                        while (true) {
-                            const { done, value } = await reader.read();
-                            if (done) {
-                                ctrl.close();
-                                break;
+                        try {
+                            while (true) {
+                                const { done, value } = await reader.read();
+                                if (done) {
+                                    ctrl.close();
+                                    break;
+                                }
+                                grandDownloaded += value.length;
+                                const now = performance.now();
+                                if (now - lastProgressEmit >= 150) {
+                                    lastProgressEmit = now;
+                                    onProgress({ 
+                                        downloaded: grandDownloaded, 
+                                        total: grandTotal, 
+                                        percent: grandTotal > 0 ? Math.min(99.9, (grandDownloaded / grandTotal) * 100) : 0, 
+                                        status: 'downloading' 
+                                    });
+                                }
+                                ctrl.enqueue(value);
                             }
-                            grandDownloaded += value.length;
-                            onProgress({ 
-                                downloaded: grandDownloaded, 
-                                total: grandTotal, 
-                                percent: grandTotal > 0 ? Math.min(99.9, (grandDownloaded / grandTotal) * 100) : 0, 
-                                status: 'downloading' 
-                            });
-                            ctrl.enqueue(value);
+                        } catch (streamErr) {
+                            ctrl.error(streamErr);
                         }
+                    },
+                    cancel() {
+                        reader.cancel().catch(() => {});
                     }
                 });
 
@@ -422,33 +445,42 @@ class DownloadManager {
                 }
 
                 let bytesSinceCommit = 0;
+                let lastOpfsProgressEmit = 0;
                 const reader = response.body.getReader();
-                while (true) {
-                    if (controller.signal.aborted) {
-                        throw new DOMException('Aborted', 'AbortError');
-                    }
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    if (controller.signal.aborted) {
-                        throw new DOMException('Aborted', 'AbortError');
-                    }
-
-                    await writable.write(value);
-                    downloaded += value.length;
-                    bytesSinceCommit += value.length;
-                    onProgress({ downloaded, total, percent: (downloaded / total) * 100, status: 'downloading' });
-
-                    if (bytesSinceCommit >= OPFS_COMMIT_INTERVAL && downloaded < total) {
-                        await writable.close();
-                        writable = null;
-                        bytesSinceCommit = 0;
-                        await db.put(META_STORE, { modelName, total, status: 'downloading', downloaded });
+                try {
+                    while (true) {
                         if (controller.signal.aborted) {
                             throw new DOMException('Aborted', 'AbortError');
                         }
-                        writable = await fileHandle.createWritable({ keepExistingData: true });
-                        await writable.seek(downloaded);
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        if (controller.signal.aborted) {
+                            throw new DOMException('Aborted', 'AbortError');
+                        }
+
+                        await writable.write(value);
+                        downloaded += value.length;
+                        bytesSinceCommit += value.length;
+                        const now = performance.now();
+                        if (now - lastOpfsProgressEmit >= 150 || downloaded >= total) {
+                            lastOpfsProgressEmit = now;
+                            onProgress({ downloaded, total, percent: (downloaded / total) * 100, status: 'downloading' });
+                        }
+
+                        if (bytesSinceCommit >= OPFS_COMMIT_INTERVAL && downloaded < total) {
+                            await writable.close();
+                            writable = null;
+                            bytesSinceCommit = 0;
+                            await db.put(META_STORE, { modelName, total, status: 'downloading', downloaded });
+                            if (controller.signal.aborted) {
+                                throw new DOMException('Aborted', 'AbortError');
+                            }
+                            writable = await fileHandle.createWritable({ keepExistingData: true });
+                            await writable.seek(downloaded);
+                        }
                     }
+                } finally {
+                    reader.releaseLock();
                 }
                 await writable.close();
                 writable = null;
@@ -480,13 +512,6 @@ class DownloadManager {
     }
     
     private async runIdbDownload(modelName: string, url: string, hfApiKey: string, onProgress: (progress: DownloadProgress) => void, isResume: boolean): Promise<void> {
-        /*
-        if (!hfApiKey) {
-            onProgress({ downloaded: 0, total: 0, percent: 0, status: 'error', error: 'Hugging Face API Key is required.' });
-            return;
-        }
-        */
-
         const controller = new AbortController();
         this.controllers.set(modelName, controller);
         
@@ -499,6 +524,9 @@ class DownloadManager {
             const db = await this.getDb();
             if (isResume) {
                 const meta = await db.get(META_STORE, modelName);
+                if (controller.signal.aborted) {
+                    throw new DOMException('Aborted', 'AbortError');
+                }
                 if (!meta || !meta.total) {
                     // If no metadata, treat as a new download
                     return this.runIdbDownload(modelName, url, hfApiKey, onProgress, false);
@@ -508,14 +536,7 @@ class DownloadManager {
                 downloaded = chunks.reduce((acc, chunk) => acc + chunk.data.byteLength, 0);
                 chunkIndex = chunks.length;
             } else {
-                 await this.deleteModel(modelName); // Clear any old data before a fresh start
-                 /*
-                 const headResponse = await fetch(url, { 
-                    method: 'HEAD',
-                    headers: { 'Authorization': `Bearer ${hfApiKey}` },
-                    signal: controller.signal 
-                });
-                */
+                await this.deleteModel(modelName); // Clear any old data before a fresh start
                 const headResponse = await fetch(url, { 
                     method: 'HEAD',
                     signal: controller.signal 
@@ -531,12 +552,6 @@ class DownloadManager {
                 const start = downloaded;
                 const end = Math.min(downloaded + CHUNK_SIZE - 1, total - 1);
 
-                /*
-                const chunkResponse = await fetch(url, {
-                    headers: { 'Range': `bytes=${start}-${end}`, 'Authorization': `Bearer ${hfApiKey}` },
-                    signal: controller.signal,
-                });
-                */
                 const chunkResponse = await fetch(url, {
                     headers: { 'Range': `bytes=${start}-${end}` },
                     signal: controller.signal,
@@ -565,12 +580,16 @@ class DownloadManager {
     private handleDownloadError(error: unknown, modelName: string, downloaded: number, total: number, onProgress: (progress: DownloadProgress) => void) {
         if ((error as any)?.name === 'AbortError') {
             console.log(`Download for ${modelName} was paused.`);
-            this.getDb().then(db => db.put(META_STORE, { modelName, total, status: 'paused', downloaded }));
+            this.getDb()
+                .then(db => db.put(META_STORE, { modelName, total, status: 'paused', downloaded }))
+                .catch(err => console.warn(`Failed to save paused state for ${modelName}:`, err));
             onProgress({ downloaded, total, percent: total > 0 ? (downloaded / total) * 100 : 0, status: 'paused' });
         } else {
             const errorMessage = error instanceof Error ? error.message : 'Unknown download error';
             console.error(`Download error for ${modelName}:`, error);
-            this.getDb().then(db => db.put(META_STORE, { modelName, status: 'error', error: errorMessage, total }));
+            this.getDb()
+                .then(db => db.put(META_STORE, { modelName, status: 'error', error: errorMessage, total }))
+                .catch(err => console.warn(`Failed to save error state for ${modelName}:`, err));
             onProgress({ downloaded, total, percent: total > 0 ? (downloaded / total) * 100 : 0, status: 'error', error: errorMessage });
         }
     }
@@ -799,14 +818,18 @@ class DownloadManager {
 
         const stream = new ReadableStream({
             async start(controller) {
-                const tx = db.transaction(CHUNKS_STORE, 'readonly');
-                const index = tx.objectStore(CHUNKS_STORE).index('modelName');
-                let cursor = await index.openCursor(IDBKeyRange.only(modelName));
-                while (cursor) {
-                    controller.enqueue(new Uint8Array(cursor.value.data));
-                    cursor = await cursor.continue();
+                try {
+                    const tx = db.transaction(CHUNKS_STORE, 'readonly');
+                    const index = tx.objectStore(CHUNKS_STORE).index('modelName');
+                    let cursor = await index.openCursor(IDBKeyRange.only(modelName));
+                    while (cursor) {
+                        controller.enqueue(new Uint8Array(cursor.value.data));
+                        cursor = await cursor.continue();
+                    }
+                    controller.close();
+                } catch (err) {
+                    controller.error(err);
                 }
-                controller.close();
             }
         });
 

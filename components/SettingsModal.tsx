@@ -95,6 +95,95 @@ interface SettingsModalProps {
     onClearSettings: () => void;
 }
 
+const SELECTABLE_LANGUAGES = LANGUAGES.filter(l => l.code !== 'auto');
+
+const formatBytes = (bytes: number, decimals = 2) => {
+    if (!bytes || bytes === 0) return '0 Bytes';
+    const k = 1024;
+    const dm = decimals < 0 ? 0 : decimals;
+    const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
+};
+
+const TabButton: React.FC<{ tabName: string; label: string; activeTab: string; onSelect: (tab: string) => void }> = ({ tabName, label, activeTab, onSelect }) => (
+    <button
+        onClick={() => onSelect(tabName)}
+        className={`px-4 py-2 text-sm font-medium rounded-md focus:outline-none ${
+            activeTab === tabName
+                ? 'bg-blue-100 text-blue-700'
+                : 'text-gray-500 hover:text-gray-700'
+        }`}
+        aria-selected={activeTab === tabName}
+        role="tab"
+    >
+        {label}
+    </button>
+);
+
+const SubTabButton: React.FC<{ subTabName: string; label: string; activeSubTab: string; onSelect: (tab: string) => void }> = ({ subTabName, label, activeSubTab, onSelect }) => (
+    <button
+        onClick={() => onSelect(subTabName)}
+        className={`w-full px-4 py-2 text-sm font-medium rounded-md focus:outline-none transition-colors ${
+            activeSubTab === subTabName
+                ? 'bg-white text-blue-700 shadow-sm'
+                : 'text-gray-500 hover:bg-gray-200'
+        }`}
+        aria-selected={activeSubTab === subTabName}
+        role="tab"
+    >
+        {label}
+    </button>
+);
+
+const ActionButton: React.FC<{ onClick: () => void; text: string; className?: string; disabled?: boolean }> = ({ onClick, text, className = 'bg-blue-500 hover:bg-blue-600', disabled }) => (
+    <button
+        onClick={onClick}
+        disabled={disabled}
+        className={`text-white text-xs font-semibold py-1 px-3 rounded-md transition-colors disabled:bg-gray-300 disabled:cursor-not-allowed ${className}`}
+    >
+        {text}
+    </button>
+);
+
+const Slider: React.FC<{ id: string; label: string; value: number; onChange: (e: React.ChangeEvent<HTMLInputElement>) => void; min: number; max: number; step: number }> = ({ id, label, value, onChange, min, max, step }) => (
+    <div>
+        <label htmlFor={id} className="flex justify-between items-center text-sm font-medium text-gray-700 mb-1">
+            <span>{label}</span>
+            <span className="text-gray-500 font-normal">{value}</span>
+        </label>
+        <input
+            type="range"
+            id={id}
+            min={min}
+            max={max}
+            step={step}
+            value={value}
+            onChange={onChange}
+            className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer"
+        />
+    </div>
+);
+
+const ToggleSwitch: React.FC<{ id: string; isEnabled: boolean; setIsEnabled: (enabled: boolean) => void; title: string; description: string; disabled?: boolean }> = ({ id, isEnabled, setIsEnabled, title, description, disabled }) => (
+    <div className="flex items-center justify-between">
+        <label htmlFor={id} className={`text-sm font-medium ${disabled ? 'text-gray-400' : 'text-gray-700'}`}>
+            {title}
+            <span className={`block text-xs ${disabled ? 'text-gray-300' : 'text-gray-500'}`}>{description}</span>
+        </label>
+        <button
+            id={id}
+            onClick={() => !disabled && setIsEnabled(!isEnabled)}
+            disabled={disabled}
+            className={`relative inline-flex items-center h-6 rounded-full w-11 transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 ${isEnabled ? 'bg-blue-600' : 'bg-gray-200'} ${disabled ? 'opacity-50 cursor-not-allowed' : ''}`}
+            role="switch"
+            aria-checked={isEnabled}
+        >
+            <span className={`inline-block w-4 h-4 transform bg-white rounded-full transition-transform ${isEnabled ? 'translate-x-6' : 'translate-x-1'}`} />
+        </button>
+    </div>
+);
+
 const SettingsModal: React.FC<SettingsModalProps> = ({ 
     isOpen, 
     onClose, 
@@ -248,6 +337,12 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
         }
         prevIsOpenRef.current = isOpen;
     }, [isOpen]);
+
+    useEffect(() => {
+        return () => {
+            stopVoiceTest();
+        };
+    }, []);
     
     // Standardized Google Web Speech / BCP 47 voice matching
     useEffect(() => {
@@ -320,9 +415,9 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
         setAudioGainValue(1.0);
         onClearAsrCache();
 
-        OFFLINE_MODELS.forEach(model => model.value && onDeleteModel(model.value));
+        [...OFFLINE_MODELS, ...OFFLINE_MODELS_TS].forEach(model => model.value && onDeleteModel(model.value));
         onClearSettings();
-        onSave('', 'gemini-3.5-flash-lite', '', '', ASR_MODELS[0].id, false, false, false, true, 'gemini', '', false, '', 1, 1, false, 2048, 40, 0.3, 1, false, false, 0, false, 0, 'PP_v6_small', false, 'whisper', 'NORMAL', 1);
+        onSave('', 'gemini-3.5-flash-lite', '', '', ASR_MODELS[0].id, false, false, false, true, 'gemini', '', false, '', 1, 1, false, 2048, 40, 0.3, 1, false, false, 0, false, 1.0, 'PP_v6_small', false, 'whisper', 'NORMAL', 1);
     };
 
     const handleDownloadedModelSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -342,62 +437,12 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
         onOcrModelChange(selectedOcrModel);
     };
 
-    const TabButton: React.FC<{tabName: string; label: string}> = ({tabName, label}) => (
-        <button
-           onClick={() => setActiveTab(tabName)}
-           className={`px-4 py-2 text-sm font-medium rounded-md focus:outline-none ${
-               activeTab === tabName
-                   ? 'bg-blue-100 text-blue-700'
-                   : 'text-gray-500 hover:text-gray-700'
-           }`}
-           aria-selected={activeTab === tabName}
-           role="tab"
-       >
-           {label}
-       </button>
-   );
-
-   const SubTabButton: React.FC<{subTabName: string; label: string}> = ({subTabName, label}) => (
-    <button
-       onClick={() => setActiveOfflineSubTab(subTabName)}
-       className={`w-full px-4 py-2 text-sm font-medium rounded-md focus:outline-none transition-colors ${
-           activeOfflineSubTab === subTabName
-               ? 'bg-white text-blue-700 shadow-sm'
-               : 'text-gray-500 hover:bg-gray-200'
-       }`}
-       aria-selected={activeOfflineSubTab === subTabName}
-       role="tab"
-   >
-       {label}
-   </button>
-);
-   
-    const formatBytes = (bytes: number, decimals = 2) => {
-        if (!bytes || bytes === 0) return '0 Bytes';
-        const k = 1024;
-        const dm = decimals < 0 ? 0 : decimals;
-        const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
-        const i = Math.floor(Math.log(bytes) / Math.log(k));
-        return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
-    }
-    
-    const renderDownloadControls = (model: { name: string, value: string, url?: string, dtype?: string }) => {
+    const renderDownloadControls = (model: { name: string; value: string; url?: string; dtype?: string | Record<string, string> }) => {
         const progress = downloadProgress[model.value] || { status: 'not_started', percent: 0, downloaded: 0, total: 0 };
         const isInitializingThisModel = isOfflineModelInitializing && offlineModelName === model.value;
 
-        const ActionButton: React.FC<{ onClick: () => void, text: string, className?: string, disabled?: boolean }> = ({ onClick, text, className = 'bg-blue-500 hover:bg-blue-600', disabled }) => (
-            <button
-                onClick={onClick}
-                disabled={disabled}
-                className={`text-white text-xs font-semibold py-1 px-3 rounded-md transition-colors disabled:bg-gray-300 disabled:cursor-not-allowed ${className}`}
-            >
-                {text}
-            </button>
-        );
-
         const isProcessing = isInitializingThisModel || progress.status === 'consolidating';
-        const statusKey = isProcessing ? progress.status : progress.status;
-        const statusText = t(`common.status.${statusKey}`);
+        const statusText = t(`common.status.${progress.status}`);
         const isTSModel = !model.url;
 
         return (
@@ -415,7 +460,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                             className="h-4 w-4 text-blue-600 border-gray-300 focus:ring-blue-500 disabled:cursor-not-allowed"
                         />
                         <label htmlFor={`model-${model.value}`} className="ml-2 text-sm font-medium text-gray-800">
-                            {model.name} {isTSModel && <span className="text-xs text-blue-500"></span>}
+                            {model.name}
                         </label>
                     </div>
                      <div className="flex items-center space-x-2">
@@ -444,45 +489,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                  {progress.status === 'error' && <p className="text-xs text-red-600 mt-1">{t('settings.statusError', { error: progress.error })}</p>}
              </div>
         );
-    }
-
-    const Slider: React.FC<{id: string, label: string, value: number, onChange: (e: React.ChangeEvent<HTMLInputElement>) => void, min: number, max: number, step: number}> = ({ id, label, value, onChange, min, max, step }) => (
-        <div>
-            <label htmlFor={id} className="flex justify-between items-center text-sm font-medium text-gray-700 mb-1">
-                <span>{label}</span>
-                <span className="text-gray-500 font-normal">{value}</span>
-            </label>
-            <input
-                type="range"
-                id={id}
-                min={min}
-                max={max}
-                step={step}
-                value={value}
-                onChange={onChange}
-                className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer"
-            />
-        </div>
-    );
-
-    const ToggleSwitch: React.FC<{id: string, isEnabled: boolean, setIsEnabled: (enabled: boolean) => void, title: string, description: string, disabled?: boolean}> = ({ id, isEnabled, setIsEnabled, title, description, disabled }) => (
-        <div className="flex items-center justify-between">
-            <label htmlFor={id} className={`text-sm font-medium ${disabled ? 'text-gray-400' : 'text-gray-700'}`}>
-                {title}
-                <span className={`block text-xs ${disabled ? 'text-gray-300' : 'text-gray-500'}`}>{description}</span>
-            </label>
-            <button
-                id={id}
-                onClick={() => !disabled && setIsEnabled(!isEnabled)}
-                disabled={disabled}
-                className={`relative inline-flex items-center h-6 rounded-full w-11 transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 ${isEnabled ? 'bg-blue-600' : 'bg-gray-200'} ${disabled ? 'opacity-50 cursor-not-allowed' : ''}`}
-                role="switch"
-                aria-checked={isEnabled}
-            >
-                <span className={`inline-block w-4 h-4 transform bg-white rounded-full transition-transform ${isEnabled ? 'translate-x-6' : 'translate-x-1'}`}/>
-            </button>
-        </div>
-    );
+    };
 
     return (
         <div 
@@ -516,11 +523,11 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="border-b border-gray-200">
                     <nav className="flex space-x-2 p-2 overflow-x-auto" role="tablist" aria-label="Settings tabs">
-                       <TabButton tabName="online" label={t('settings.tabOnline')} />
-                       <TabButton tabName="offline" label={t('settings.tabOffline')} />
-                       <TabButton tabName="speech" label={t('settings.tabSpeech')} />
-                       <TabButton tabName="tts" label={t('settings.tabTts')} />
-                       <TabButton tabName="ocr" label={t('settings.tabOcr')} />
+                       <TabButton tabName="online" label={t('settings.tabOnline')} activeTab={activeTab} onSelect={setActiveTab} />
+                       <TabButton tabName="offline" label={t('settings.tabOffline')} activeTab={activeTab} onSelect={setActiveTab} />
+                       <TabButton tabName="speech" label={t('settings.tabSpeech')} activeTab={activeTab} onSelect={setActiveTab} />
+                       <TabButton tabName="tts" label={t('settings.tabTts')} activeTab={activeTab} onSelect={setActiveTab} />
+                       <TabButton tabName="ocr" label={t('settings.tabOcr')} activeTab={activeTab} onSelect={setActiveTab} />
                     </nav>
                 </div>
 
@@ -606,8 +613,8 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     {activeTab === 'offline' && (
                         <div role="tabpanel" id="offline-settings" aria-labelledby="offline-tab" className="space-y-4">
                             <div className="flex space-x-1 p-1 bg-gray-100 rounded-lg">
-                                <SubTabButton subTabName="models" label={t('settings.subTabModels')} />
-                                <SubTabButton subTabName="params" label={t('settings.subTabParameters')} />
+                                <SubTabButton subTabName="models" label={t('settings.subTabModels')} activeSubTab={activeOfflineSubTab} onSelect={setActiveOfflineSubTab} />
+                                <SubTabButton subTabName="params" label={t('settings.subTabParameters')} activeSubTab={activeOfflineSubTab} onSelect={setActiveOfflineSubTab} />
                             </div>
                             {activeOfflineSubTab === 'models' && (
                                 <div className="space-y-6 pt-2">
@@ -970,7 +977,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                                         }}
                                         className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 bg-white text-sm"
                                     >
-                                        {LANGUAGES.filter(l => l.code !== 'auto').map(lang => (
+                                        {SELECTABLE_LANGUAGES.map(lang => (
                                             <option key={lang.code} value={lang.code}>
                                                 {t(lang.name)} ({normalizeWebSpeechLang(lang.code)})
                                             </option>
@@ -1086,7 +1093,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                      <button 
                         onClick={handleClear}
                         className="text-red-600 font-medium py-2 px-4 rounded-lg hover:bg-red-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-red-500 transition-colors"
-                        aria-label={t('history.clearAriaLabel')}
+                        aria-label={t('settings.clearSettingsButton')}
                     >
                         {t('settings.clearSettingsButton')}
                     </button>

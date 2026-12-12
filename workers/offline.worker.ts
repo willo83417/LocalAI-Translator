@@ -111,6 +111,12 @@ self.onmessage = async (event: MessageEvent) => {
         case 'init':
             const engine = payload.engine || 'mediapipe';
             if (inferenceWorker && currentEngine !== engine) {
+                 if (twoStepState) {
+                     twoStepState.reject(new DOMException('Inference engine changed.', 'AbortError'));
+                     twoStepState = null;
+                 }
+                 inferenceWorker.onmessage = null;
+                 inferenceWorker.onerror = null;
                  inferenceWorker.terminate();
                  inferenceWorker = null;
             }

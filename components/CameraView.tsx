@@ -27,11 +27,20 @@ type OrientationAngle = 0 | 90 | 180 | 270;
 type OrientationMode = 'auto' | 0 | 90 | 270;
 type GuideShape = 'none' | 'doc' | 'strip';
 
+const VIDEO_CONSTRAINTS: MediaTrackConstraints = {
+    facingMode: 'environment',
+    width: { ideal: 1920 },
+    height: { ideal: 1080 }
+};
+
 const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, imageFormat = 'image/webp' }) => {
     const { t } = useTranslation();
     const webcamRef = useRef<Webcam>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const [stream, setStream] = useState<MediaStream | null>(null);
+    const streamRef = useRef<MediaStream | null>(null);
+    const isMountedRef = useRef(true);
+    const confirmTimerRef = useRef<number | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [isCapturing, setIsCapturing] = useState(false);
     const isApplyingConstraints = useRef(false);
@@ -49,9 +58,8 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
     const [guideNotification, setGuideNotification] = useState<string | null>(null);
     const guideNotificationTimer = useRef<number | null>(null);
 
-    // Preview state
+    // Preview state (single source of truth to avoid duplicating multi-MB base64 data URLs)
     const [previewImage, setPreviewImage] = useState<string | null>(null);
-    const [rawCapturedImage, setRawCapturedImage] = useState<string | null>(null);
     const [cropMode, setCropMode] = useState<'full' | 'strip' | 'doc'>('full');
     const [imageDimensions, setImageDimensions] = useState<{ width: number; height: number } | null>(null);
 
@@ -260,20 +268,66 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
         return (Math.log(actual / min) / Math.log(max / min)) * 100;
     }, []);
 
+    const stopActiveStream = useCallback(() => {
+        if (streamRef.current) {
+            streamRef.current.getTracks().forEach(track => {
+                try { track.stop(); } catch {}
+            });
+            streamRef.current = null;
+        }
+        setStream(null);
+        setTorchOn(false);
+        setTorchSupported(false);
+        setZoomSupported(false);
+        setZoomPercent(0);
+    }, []);
+
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            if (guideNotificationTimer.current !== null) {
+                window.clearTimeout(guideNotificationTimer.current);
+                guideNotificationTimer.current = null;
+            }
+            if (confirmTimerRef.current !== null) {
+                window.clearTimeout(confirmTimerRef.current);
+                confirmTimerRef.current = null;
+            }
+            if (streamRef.current) {
+                streamRef.current.getTracks().forEach(track => {
+                    try { track.stop(); } catch {}
+                });
+                streamRef.current = null;
+            }
+        };
+    }, []);
+
     const handleUserMedia = useCallback((mediaStream: MediaStream) => {
+        if (!isMountedRef.current) {
+            mediaStream.getTracks().forEach(track => track.stop());
+            return;
+        }
+        if (streamRef.current && streamRef.current !== mediaStream) {
+            streamRef.current.getTracks().forEach(track => {
+                try { track.stop(); } catch {}
+            });
+        }
+        streamRef.current = mediaStream;
         setStream(mediaStream);
         const track = mediaStream.getVideoTracks()[0];
         if (!track) return;
 
         const capabilities = (track.getCapabilities() as any) || {};
-        if (capabilities.torch) {
-            setTorchSupported(true);
-        }
+        setTorchSupported(Boolean(capabilities.torch));
+        setTorchOn(false);
         if (capabilities.zoom) {
             setZoomSupported(true);
             setZoomLimits({ min: capabilities.zoom.min, max: capabilities.zoom.max });
             const currentZoom = (track.getSettings() as any).zoom || capabilities.zoom.min;
             setZoomPercent(getPercentFromZoom(currentZoom, capabilities.zoom.min, capabilities.zoom.max));
+        } else {
+            setZoomSupported(false);
         }
     }, [getPercentFromZoom]);
 
@@ -285,6 +339,7 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
         
         const actualZoom = getActualZoom(newPercent, zoomLimits.min, zoomLimits.max);
         const track = stream.getVideoTracks()[0];
+        if (!track || track.readyState !== 'live') return;
         
         try {
             isApplyingConstraints.current = true;
@@ -303,13 +358,16 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
         
         const newTorchState = !torchOn;
         const track = stream.getVideoTracks()[0];
+        if (!track || track.readyState !== 'live') return;
         
         try {
             isApplyingConstraints.current = true;
             await track.applyConstraints({
                 advanced: [{ torch: newTorchState }]
             } as any);
-            setTorchOn(newTorchState);
+            if (isMountedRef.current) {
+                setTorchOn(newTorchState);
+            }
         } catch (err) {
             console.error('Failed to apply torch:', err);
         } finally {
@@ -405,14 +463,19 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
             }
 
             const fullDataUrl = canvas.toDataURL(imageFormat, 0.92);
-            setRawCapturedImage(fullDataUrl);
+            const capturedW = canvas.width;
+            const capturedH = canvas.height;
+            canvas.width = 0;
+            canvas.height = 0;
+
+            stopActiveStream();
             setPreviewImage(fullDataUrl);
-            setImageDimensions({ width: canvas.width, height: canvas.height });
+            setImageDimensions({ width: capturedW, height: capturedH });
 
             // Apply framing guide if one was active in camera view
             if (guideShape !== 'none') {
                 setCropMode(guideShape);
-                setCropBox(getDefaultCropBox(guideShape, canvas.width, canvas.height));
+                setCropBox(getDefaultCropBox(guideShape, capturedW, capturedH));
             } else {
                 setCropMode('full');
             }
@@ -540,16 +603,21 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
 
     // Rotate the currently previewed image by 90 degrees (clockwise or counter-clockwise)
     const handleRotatePreview = useCallback((direction: 'cw' | 'ccw') => {
-        const baseSrc = rawCapturedImage || previewImage;
+        const baseSrc = previewImage;
         if (!baseSrc) return;
 
         const img = new Image();
         img.onload = () => {
+            if (!isMountedRef.current) return;
             const canvas = document.createElement('canvas');
             canvas.width = img.height;
             canvas.height = img.width;
             const ctx = canvas.getContext('2d');
-            if (!ctx) return;
+            if (!ctx) {
+                canvas.width = 0;
+                canvas.height = 0;
+                return;
+            }
 
             if (direction === 'cw') {
                 ctx.translate(canvas.width, 0);
@@ -561,16 +629,20 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
 
             ctx.drawImage(img, 0, 0);
             const rotatedDataUrl = canvas.toDataURL(imageFormat, 0.92);
-            setRawCapturedImage(rotatedDataUrl);
+            const rotW = canvas.width;
+            const rotH = canvas.height;
+            canvas.width = 0;
+            canvas.height = 0;
+
             setPreviewImage(rotatedDataUrl);
-            setImageDimensions({ width: canvas.width, height: canvas.height });
+            setImageDimensions({ width: rotW, height: rotH });
 
             if (cropMode !== 'full') {
-                setCropBox(getDefaultCropBox(cropMode, canvas.width, canvas.height));
+                setCropBox(getDefaultCropBox(cropMode, rotW, rotH));
             }
         };
         img.src = baseSrc;
-    }, [rawCapturedImage, previewImage, cropMode, imageFormat, getDefaultCropBox]);
+    }, [previewImage, cropMode, imageFormat, getDefaultCropBox]);
 
     // File import from gallery
     const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -580,10 +652,12 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
         try {
             const reader = new FileReader();
             reader.onload = (e) => {
+                if (!isMountedRef.current) return;
                 const imageDataUrl = e.target?.result as string;
                 if (imageDataUrl) {
                     const img = new Image();
                     img.onload = () => {
+                        if (!isMountedRef.current) return;
                         let { width, height } = img;
                         const maxDimension = 1920; // High resolution for OCR
                         
@@ -601,31 +675,32 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
                         canvas.width = width;
                         canvas.height = height;
                         const ctx = canvas.getContext('2d');
+                        stopActiveStream();
                         if (ctx) {
                             ctx.drawImage(img, 0, 0, width, height);
                             try {
                                 const dataUrl = canvas.toDataURL(imageFormat, 0.92);
-                                setRawCapturedImage(dataUrl);
                                 setPreviewImage(dataUrl);
                                 setCropMode('full');
                                 setImageDimensions({ width, height });
                             } catch {
                                 const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.92);
-                                setRawCapturedImage(jpegDataUrl);
                                 setPreviewImage(jpegDataUrl);
                                 setCropMode('full');
                                 setImageDimensions({ width, height });
                             }
                         } else {
-                            setRawCapturedImage(imageDataUrl);
                             setPreviewImage(imageDataUrl);
                             setCropMode('full');
                             setImageDimensions({ width: img.width, height: img.height });
                         }
+                        canvas.width = 0;
+                        canvas.height = 0;
                         setIsCapturing(false);
                     };
                     img.onerror = () => {
-                        setRawCapturedImage(imageDataUrl);
+                        if (!isMountedRef.current) return;
+                        stopActiveStream();
                         setPreviewImage(imageDataUrl);
                         setCropMode('full');
                         setIsCapturing(false);
@@ -648,19 +723,28 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
     }, [onImageCaptured]);
 
     const handleConfirm = useCallback(() => {
-        const baseSrc = rawCapturedImage || previewImage;
+        const baseSrc = previewImage;
         if (!baseSrc) return;
 
-        if (cropMode === 'full') {
-            setTimeout(() => {
-                onImageCapturedRef.current(baseSrc, isLensEnabled);
+        const scheduleCaptureCallback = (url: string) => {
+            if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+            confirmTimerRef.current = window.setTimeout(() => {
+                confirmTimerRef.current = null;
+                if (isMountedRef.current) {
+                    onImageCapturedRef.current(url, isLensEnabled);
+                }
             }, 50);
+        };
+
+        if (cropMode === 'full') {
+            scheduleCaptureCallback(baseSrc);
             return;
         }
 
         // Accurately crop to user's positioned cropBox on physical resolution
         const img = new Image();
         img.onload = () => {
+            if (!isMountedRef.current) return;
             const cropX = Math.max(0, Math.round((cropBox.x / 100) * img.width));
             const cropY = Math.max(0, Math.round((cropBox.y / 100) * img.height));
             const cropW = Math.max(10, Math.min(img.width - cropX, Math.round((cropBox.w / 100) * img.width)));
@@ -673,33 +757,33 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
             if (ctx) {
                 ctx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
                 const croppedUrl = canvas.toDataURL(imageFormat, 0.92);
-                setTimeout(() => {
-                    onImageCapturedRef.current(croppedUrl, isLensEnabled);
-                }, 50);
+                canvas.width = 0;
+                canvas.height = 0;
+                scheduleCaptureCallback(croppedUrl);
             } else {
-                setTimeout(() => {
-                    onImageCapturedRef.current(baseSrc, isLensEnabled);
-                }, 50);
+                canvas.width = 0;
+                canvas.height = 0;
+                scheduleCaptureCallback(baseSrc);
             }
         };
         img.onerror = () => {
-            onImageCapturedRef.current(baseSrc, isLensEnabled);
+            if (isMountedRef.current) {
+                onImageCapturedRef.current(baseSrc, isLensEnabled);
+            }
         };
         img.src = baseSrc;
-    }, [rawCapturedImage, previewImage, cropMode, cropBox, isLensEnabled, imageFormat]);
+    }, [previewImage, cropMode, cropBox, isLensEnabled, imageFormat]);
 
     const handleRetake = useCallback(() => {
+        stopActiveStream();
         setPreviewImage(null);
-        setRawCapturedImage(null);
         setCropMode('full');
         setImageDimensions(null);
-    }, []);
+    }, [stopActiveStream]);
 
-    const videoConstraints: MediaTrackConstraints = {
-        facingMode: 'environment',
-        width: { ideal: 1920 },
-        height: { ideal: 1080 }
-    };
+    const handleUserMediaError = useCallback(() => {
+        setError(t('camera.errorAccess'));
+    }, [t]);
 
     return (
         <div className="fixed inset-0 bg-black z-50 flex flex-col items-center justify-center overflow-hidden select-none" role="dialog" aria-modal="true">
@@ -711,9 +795,9 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
                             audio={false}
                             screenshotFormat={imageFormat}
                             screenshotQuality={0.92}
-                            videoConstraints={videoConstraints}
+                            videoConstraints={VIDEO_CONSTRAINTS}
                             onUserMedia={handleUserMedia}
-                            onUserMediaError={() => setError(t('camera.errorAccess'))}
+                            onUserMediaError={handleUserMediaError}
                             className="w-full h-full object-cover"
                         />
                         <input type="file" accept="image/*" ref={fileInputRef} onChange={handleFileChange} className="hidden" />
@@ -942,7 +1026,7 @@ const CameraView: React.FC<CameraViewProps> = ({ onClose, onImageCaptured, image
                         <div className="relative flex-1 w-full flex items-center justify-center p-2 overflow-hidden">
                             <div className="relative inline-flex items-center justify-center max-w-full max-h-full select-none">
                                 <img 
-                                    src={rawCapturedImage || previewImage || ''} 
+                                    src={previewImage || ''} 
                                     alt="Captured Preview" 
                                     className="max-w-full max-h-[64vh] sm:max-h-[70vh] w-auto h-auto object-contain rounded-lg shadow-2xl block pointer-events-none" 
                                 />

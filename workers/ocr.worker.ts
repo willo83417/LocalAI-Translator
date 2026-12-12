@@ -1,9 +1,7 @@
 
-// Polyfill SharedArrayBuffer if not defined in worker scope
-// to prevent esearch-ocr from crashing on `n instanceof SharedArrayBuffer`
-if (typeof (globalThis as any).SharedArrayBuffer === 'undefined') {
-    (globalThis as any).SharedArrayBuffer = ArrayBuffer;
-}
+import { ensureSharedArrayBufferPolyfill } from './workerUtils';
+
+ensureSharedArrayBufferPolyfill();
 
 import * as ocr from 'esearch-ocr';
 import { getFromDB, setInDB } from '../utils/db';
@@ -158,10 +156,19 @@ self.onmessage = async (e: MessageEvent<any>) => {
                 // Configure ONNX Runtime inside worker (high-performance WebGPU + SIMD/COI-aware WASM)
                 configureOrtEnv(ortInstance);
                 
+                // Release any previously loaded ONNX sessions before loading a new model
+                if (ocrInstance) {
+                    try { await ocrInstance.det?.session?.release?.(); } catch {}
+                    try { await ocrInstance.rec?.session?.release?.(); } catch {}
+                    try { await ocrInstance.cls?.session?.release?.(); } catch {}
+                    try { await ocrInstance.release?.(); } catch {}
+                    ocrInstance = null;
+                }
+
                 // Set OCR environment for Worker (OffscreenCanvas)
                 (ocr as any).setOCREnv({
                     canvas: (w: number, h: number) => new OffscreenCanvas(w, h),
-                    imageData: (data: Uint8ClampedArray, w: number, h: number) => new ImageData(data, w, h)
+                    imageData: (data: Uint8ClampedArray<ArrayBuffer>, w: number, h: number) => new ImageData(data, w, h)
                 });
 
                 ocrInstance = await (ocr as any).init({
@@ -191,13 +198,13 @@ self.onmessage = async (e: MessageEvent<any>) => {
             }
             break;
 
-        case 'recognize':
-            if (!ocrInstance) {
-                post('error', 'OCR Instance not initialized');
-                return;
-            }
+        case 'recognize': {
+            const { imageData, imageBitmap } = payload || {};
             try {
-                const { imageData, imageBitmap } = payload;
+                if (!ocrInstance) {
+                    post('error', 'OCR Instance not initialized');
+                    return;
+                }
                 let finalInput = imageData;
 
                 if (imageBitmap) {
@@ -206,7 +213,6 @@ self.onmessage = async (e: MessageEvent<any>) => {
                     if (!ctx) throw new Error('Worker canvas context error');
                     ctx.drawImage(imageBitmap, 0, 0);
                     finalInput = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                    imageBitmap.close(); // Clean up
                 }
 
                 if (!finalInput) {
@@ -220,8 +226,11 @@ self.onmessage = async (e: MessageEvent<any>) => {
             } catch (err: any) {
                 console.error('OCR Worker Recognition Error:', err);
                 post('error', err.message || 'Recognition failed');
+            } finally {
+                imageBitmap?.close?.();
             }
             break;
+        }
             
         case 'unload':
             if (ocrInstance) {

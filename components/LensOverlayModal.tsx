@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { 
     X, 
@@ -13,11 +13,10 @@ import {
     ChevronUp,
     ZoomIn,
     ZoomOut,
-    RotateCcw,
     Type,
     Camera
 } from 'lucide-react';
-import type { ImageLensResult } from '../types';
+import type { ImageLensBlock, ImageLensResult } from '../types';
 
 interface LensOverlayModalProps {
     isOpen: boolean;
@@ -27,6 +26,112 @@ interface LensOverlayModalProps {
     onSpeak?: (text: string) => void;
     onCaptureAgain?: () => void;
 }
+
+// Unified layout calculation for both DOM Preview (DevMode) and Canvas Export (SaveMode)
+const computeBlockLayout = (
+    block: ImageLensBlock,
+    displayText: string,
+    scale: 'compact' | 'normal' | 'large'
+) => {
+    const [ymin, xmin, ymax, xmax] = block.box_2d;
+    const rawTopPct = ymin / 10;
+    const rawLeftPct = xmin / 10;
+    const rawWidthPct = (xmax - xmin) / 10;
+    const rawHeightPct = (ymax - ymin) / 10;
+
+    const isCompact = scale === 'compact';
+    const isLarge = scale === 'large';
+    const scaleRatio = isCompact ? 0.85 : isLarge ? 1.25 : 1.0;
+
+    const cjkCount = (displayText.match(/[\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+    const nonCjkCount = displayText.length - cjkCount;
+    const effectiveChars = Math.max(1, cjkCount + nonCjkCount * 0.55);
+
+    const isVertical = block.isVertical ?? (rawHeightPct > rawWidthPct * 1.25);
+    const isSingleColumnVertical = isVertical && (rawWidthPct <= 10 && effectiveChars <= 25);
+    const isMultiColumnVertical = isVertical && !isSingleColumnVertical;
+    const isHorizontalParagraph = !isVertical && (
+        effectiveChars > 26 ||
+        (effectiveChars > 14 && rawWidthPct > 18 && rawHeightPct > 10 && rawWidthPct < rawHeightPct * 3.8)
+    );
+
+    let widthPct: number;
+    let heightPct: number;
+    let fontStyle: string;
+
+    if (isSingleColumnVertical) {
+        const minColWidth = isCompact ? 1.7 : isLarge ? 2.6 : 2.1;
+        widthPct = Math.min(Math.max(rawWidthPct, minColWidth), 8.5);
+
+        const charCount = Math.max(1, Array.from(displayText).length);
+        const charHeightRate = isCompact ? 1.6 : isLarge ? 2.6 : 2.1;
+        const minCalculatedHeight = Math.max(isCompact ? 4.0 : isLarge ? 6.5 : 5.0, charCount * charHeightRate + 1.0);
+        const maxAvailableHeight = Math.max(5, 99.5 - rawTopPct);
+        heightPct = Math.min(maxAvailableHeight, Math.max(rawHeightPct, minCalculatedHeight));
+
+        fontStyle = isCompact
+            ? 'text-[clamp(7.5px,0.95vw,11px)] font-medium'
+            : isLarge
+            ? 'text-[clamp(10px,1.4vw,17px)] font-bold'
+            : 'text-[clamp(8.5px,1.15vw,14px)] font-medium';
+    } else if (isMultiColumnVertical) {
+        const maxAvailableWidth = Math.max(6, 99.5 - rawLeftPct);
+        widthPct = Math.min(maxAvailableWidth, Math.max(rawWidthPct, 5.5));
+
+        const maxAvailableHeight = Math.max(6, 99.5 - rawTopPct);
+        heightPct = Math.min(maxAvailableHeight, Math.max(rawHeightPct, 6));
+
+        fontStyle = isCompact
+            ? 'text-[clamp(7.5px,0.85vw,11px)] leading-[1.3] font-normal'
+            : isLarge
+            ? 'text-[clamp(10px,1.25vw,15px)] leading-[1.35] font-medium'
+            : 'text-[clamp(8.5px,1.05vw,13px)] leading-[1.32] font-normal';
+    } else if (isHorizontalParagraph) {
+        const maxAvailableWidth = Math.max(10, 99.5 - rawLeftPct);
+        widthPct = Math.min(maxAvailableWidth, Math.max(rawWidthPct, 18));
+
+        const maxAvailableHeight = Math.max(8, 99.5 - rawTopPct);
+        heightPct = Math.min(maxAvailableHeight, Math.max(rawHeightPct, 8));
+
+        fontStyle = isCompact
+            ? 'text-[clamp(7px,0.85vw,10.5px)] leading-snug font-normal'
+            : isLarge
+            ? 'text-[clamp(9.5px,1.25vw,14px)] leading-snug font-medium'
+            : 'text-[clamp(8px,1.05vw,12px)] leading-snug font-normal';
+    } else {
+        const baseMinWidth = isCompact ? 4.5 : isLarge ? 7.5 : 5.8;
+        const charWidthRate = isCompact ? 1.35 : isLarge ? 2.1 : 1.7;
+        const minReadableWidth = Math.max(baseMinWidth, effectiveChars * charWidthRate + (isCompact ? 1.4 : isLarge ? 2.4 : 1.8));
+        const maxAvailableWidth = Math.max(5, 99.5 - rawLeftPct);
+        widthPct = Math.min(maxAvailableWidth, Math.max(rawWidthPct, minReadableWidth));
+
+        const isShortLine = rawHeightPct < (3.2 * scaleRatio);
+        const minLineHeight = isShortLine
+            ? (isCompact ? 2.2 : isLarge ? 3.2 : 2.6)
+            : (isCompact ? 2.8 : isLarge ? 4.2 : 3.4);
+        const maxAvailableHeight = Math.max(2.5, 99.5 - rawTopPct);
+        heightPct = Math.min(maxAvailableHeight, Math.max(rawHeightPct, minLineHeight));
+
+        fontStyle = isCompact
+            ? 'text-[clamp(7px,0.85vw,10px)] leading-none font-medium'
+            : isLarge
+            ? 'text-[clamp(9px,1.3vw,15px)] leading-none font-semibold'
+            : 'text-[clamp(7.5px,1.05vw,12px)] leading-none font-medium';
+    }
+
+    return {
+        isVertical,
+        isSingleColumnVertical,
+        isMultiColumnVertical,
+        isHorizontalParagraph,
+        topPct: Number(rawTopPct.toFixed(2)),
+        leftPct: Number(rawLeftPct.toFixed(2)),
+        widthPct: Number(widthPct.toFixed(2)),
+        heightPct: Number(heightPct.toFixed(2)),
+        fontStyle,
+        scaleRatio,
+    };
+};
 
 const LensOverlayModal: React.FC<LensOverlayModalProps> = ({
     isOpen,
@@ -55,7 +160,19 @@ const LensOverlayModal: React.FC<LensOverlayModalProps> = ({
     // Selected block for quick focus & pronunciation
     const [selectedBlockIdx, setSelectedBlockIdx] = useState<number | null>(null);
 
-    const imageRef = useRef<HTMLImageElement>(null);
+    const copyTimerRef = useRef<number | null>(null);
+    const isMountedRef = useRef(true);
+
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            if (copyTimerRef.current !== null) {
+                clearTimeout(copyTimerRef.current);
+                copyTimerRef.current = null;
+            }
+        };
+    }, []);
 
     useEffect(() => {
         if (isOpen) {
@@ -67,6 +184,9 @@ const LensOverlayModal: React.FC<LensOverlayModalProps> = ({
             setPan({ x: 0, y: 0 });
             setSelectedBlockIdx(null);
             setFontSizeScale('normal');
+        } else if (copyTimerRef.current !== null) {
+            clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = null;
         }
     }, [isOpen, lensResult]);
 
@@ -152,6 +272,21 @@ const LensOverlayModal: React.FC<LensOverlayModalProps> = ({
         }
     };
 
+    const rawBlocks = lensResult?.blocks || [];
+    const memoizedBlockLayouts = useMemo(() => {
+        return rawBlocks.map((block, idx) => {
+            const isFlipped = !!flippedBlocks[idx];
+            const text = isFlipped ? block.sourceText : block.translatedText;
+            return {
+                block,
+                idx,
+                isFlipped,
+                text,
+                layout: computeBlockLayout(block, text, fontSizeScale),
+            };
+        });
+    }, [rawBlocks, flippedBlocks, fontSizeScale]);
+
     if (!isOpen || !lensResult) return null;
 
     const { blocks = [], imageUrl, sourceText, translatedText } = lensResult;
@@ -161,8 +296,13 @@ const LensOverlayModal: React.FC<LensOverlayModalProps> = ({
         if (!textToCopy) return;
         try {
             await navigator.clipboard.writeText(textToCopy);
+            if (!isMountedRef.current) return;
             setIsCopied(true);
-            setTimeout(() => setIsCopied(false), 2000);
+            if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = window.setTimeout(() => {
+                copyTimerRef.current = null;
+                if (isMountedRef.current) setIsCopied(false);
+            }, 2000);
         } catch (err) {
             console.error('Failed to copy text:', err);
         }
@@ -174,118 +314,6 @@ const LensOverlayModal: React.FC<LensOverlayModalProps> = ({
             ...prev,
             [index]: !prev[index]
         }));
-    };
-
-    // Unified layout calculation for both DOM Preview (DevMode) and Canvas Export (SaveMode)
-    const computeBlockLayout = (
-        block: ImageLensBlock,
-        displayText: string,
-        scale: 'compact' | 'normal' | 'large'
-    ) => {
-        const [ymin, xmin, ymax, xmax] = block.box_2d;
-        const rawTopPct = ymin / 10;
-        const rawLeftPct = xmin / 10;
-        const rawWidthPct = (xmax - xmin) / 10;
-        const rawHeightPct = (ymax - ymin) / 10;
-
-        const isCompact = scale === 'compact';
-        const isLarge = scale === 'large';
-        const scaleRatio = isCompact ? 0.85 : isLarge ? 1.25 : 1.0;
-
-        const cjkCount = (displayText.match(/[\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
-        const nonCjkCount = displayText.length - cjkCount;
-        const effectiveChars = Math.max(1, cjkCount + nonCjkCount * 0.55);
-
-        // Determine orientation
-        const isVertical = block.isVertical ?? (rawHeightPct > rawWidthPct * 1.25);
-        const isSingleColumnVertical = isVertical && (rawWidthPct <= 10 && effectiveChars <= 25);
-        const isMultiColumnVertical = isVertical && !isSingleColumnVertical;
-        // Only classify as multi-line horizontal paragraph if text is long (>25 chars) OR
-        // the box has a paragraph-like aspect ratio (not a single wide line on a short banner image)
-        const isHorizontalParagraph = !isVertical && (
-            effectiveChars > 26 ||
-            (effectiveChars > 14 && rawWidthPct > 18 && rawHeightPct > 10 && rawWidthPct < rawHeightPct * 3.8)
-        );
-
-        let widthPct: number;
-        let heightPct: number;
-        let fontStyle: string;
-
-        if (isSingleColumnVertical) {
-            // Keep single-column slim so adjacent title/subtitle columns don't collide
-            const minColWidth = isCompact ? 1.7 : isLarge ? 2.6 : 2.1;
-            widthPct = Math.min(Math.max(rawWidthPct, minColWidth), 8.5);
-
-            const charCount = Math.max(1, Array.from(displayText).length);
-            const charHeightRate = isCompact ? 1.6 : isLarge ? 2.6 : 2.1;
-            const minCalculatedHeight = Math.max(isCompact ? 4.0 : isLarge ? 6.5 : 5.0, charCount * charHeightRate + 1.0);
-            const maxAvailableHeight = Math.max(5, 99.5 - rawTopPct);
-            heightPct = Math.min(maxAvailableHeight, Math.max(rawHeightPct, minCalculatedHeight));
-
-            fontStyle = isCompact
-                ? 'text-[clamp(7.5px,0.95vw,11px)] font-medium'
-                : isLarge
-                ? 'text-[clamp(10px,1.4vw,17px)] font-bold'
-                : 'text-[clamp(8.5px,1.15vw,14px)] font-medium';
-        } else if (isMultiColumnVertical) {
-            // Multi-column vertical prose paragraph (沿革, 神德, 歷史內文)
-            const maxAvailableWidth = Math.max(6, 99.5 - rawLeftPct);
-            widthPct = Math.min(maxAvailableWidth, Math.max(rawWidthPct, 5.5));
-
-            const maxAvailableHeight = Math.max(6, 99.5 - rawTopPct);
-            heightPct = Math.min(maxAvailableHeight, Math.max(rawHeightPct, 6));
-
-            fontStyle = isCompact
-                ? 'text-[clamp(7.5px,0.85vw,11px)] leading-[1.3] font-normal'
-                : isLarge
-                ? 'text-[clamp(10px,1.25vw,15px)] leading-[1.35] font-medium'
-                : 'text-[clamp(8.5px,1.05vw,13px)] leading-[1.32] font-normal';
-        } else if (isHorizontalParagraph) {
-            const maxAvailableWidth = Math.max(10, 99.5 - rawLeftPct);
-            widthPct = Math.min(maxAvailableWidth, Math.max(rawWidthPct, 18));
-
-            const maxAvailableHeight = Math.max(8, 99.5 - rawTopPct);
-            heightPct = Math.min(maxAvailableHeight, Math.max(rawHeightPct, 8));
-
-            fontStyle = isCompact
-                ? 'text-[clamp(7px,0.85vw,10.5px)] leading-snug font-normal'
-                : isLarge
-                ? 'text-[clamp(9.5px,1.25vw,14px)] leading-snug font-medium'
-                : 'text-[clamp(8px,1.05vw,12px)] leading-snug font-normal';
-        } else {
-            // Horizontal single-line text (prices, labels, menu items, single-line banners)
-            const baseMinWidth = isCompact ? 4.5 : isLarge ? 7.5 : 5.8;
-            const charWidthRate = isCompact ? 1.35 : isLarge ? 2.1 : 1.7;
-            const minReadableWidth = Math.max(baseMinWidth, effectiveChars * charWidthRate + (isCompact ? 1.4 : isLarge ? 2.4 : 1.8));
-            const maxAvailableWidth = Math.max(5, 99.5 - rawLeftPct);
-            widthPct = Math.min(maxAvailableWidth, Math.max(rawWidthPct, minReadableWidth));
-
-            const isShortLine = rawHeightPct < (3.2 * scaleRatio);
-            const minLineHeight = isShortLine
-                ? (isCompact ? 2.2 : isLarge ? 3.2 : 2.6)
-                : (isCompact ? 2.8 : isLarge ? 4.2 : 3.4);
-            const maxAvailableHeight = Math.max(2.5, 99.5 - rawTopPct);
-            heightPct = Math.min(maxAvailableHeight, Math.max(rawHeightPct, minLineHeight));
-
-            fontStyle = isCompact
-                ? 'text-[clamp(7px,0.85vw,10px)] leading-none font-medium'
-                : isLarge
-                ? 'text-[clamp(9px,1.3vw,15px)] leading-none font-semibold'
-                : 'text-[clamp(7.5px,1.05vw,12px)] leading-none font-medium';
-        }
-
-        return {
-            isVertical,
-            isSingleColumnVertical,
-            isMultiColumnVertical,
-            isHorizontalParagraph,
-            topPct: Number(rawTopPct.toFixed(2)),
-            leftPct: Number(rawLeftPct.toFixed(2)),
-            widthPct: Number(widthPct.toFixed(2)),
-            heightPct: Number(heightPct.toFixed(2)),
-            fontStyle,
-            scaleRatio,
-        };
     };
 
     // Download combined image with rendered translated text using Canvas
@@ -372,7 +400,6 @@ const LensOverlayModal: React.FC<LensOverlayModalProps> = ({
 
                         const colWidth = fontSize * 1.36;
                         const charH = fontSize * 1.18;
-                        const charsPerCol = Math.max(4, Math.floor(usableH / charH));
 
                         ctx.font = `500 ${fontSize}px sans-serif, system-ui`;
 
@@ -435,18 +462,29 @@ const LensOverlayModal: React.FC<LensOverlayModalProps> = ({
                 }
             }
 
-            // Export to PNG and trigger download
-            const dataUrl = canvas.toDataURL('image/png', 0.95);
-            const downloadLink = document.createElement('a');
-            downloadLink.href = dataUrl;
-            downloadLink.download = `lens-translation-${Date.now()}.png`;
-            document.body.appendChild(downloadLink);
-            downloadLink.click();
-            document.body.removeChild(downloadLink);
+            // Export to PNG via Blob URL (avoids massive base64 string in JS heap) and release canvas backing store
+            const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png', 0.95));
+            canvas.width = 0;
+            canvas.height = 0;
+            if (blob) {
+                const blobUrl = URL.createObjectURL(blob);
+                try {
+                    const downloadLink = document.createElement('a');
+                    downloadLink.href = blobUrl;
+                    downloadLink.download = `lens-translation-${Date.now()}.png`;
+                    document.body.appendChild(downloadLink);
+                    downloadLink.click();
+                    document.body.removeChild(downloadLink);
+                } finally {
+                    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+                }
+            }
         } catch (err) {
             console.error('Failed to export translated image:', err);
         } finally {
-            setIsDownloading(false);
+            if (isMountedRef.current) {
+                setIsDownloading(false);
+            }
         }
     };
 
@@ -561,6 +599,7 @@ const LensOverlayModal: React.FC<LensOverlayModalProps> = ({
                 onMouseDown={handleMouseDown}
                 onMouseMove={handleMouseMove}
                 onMouseUp={handleMouseUp}
+                onMouseLeave={handleMouseUp}
                 onTouchStart={handleTouchStart}
                 onTouchMove={handleTouchMove}
                 onTouchEnd={handleTouchEnd}
@@ -626,7 +665,6 @@ const LensOverlayModal: React.FC<LensOverlayModalProps> = ({
                     }}
                 >
                     <img
-                        ref={imageRef}
                         src={imageUrl}
                         alt="Lens Target"
                         className="max-w-full max-h-[82vh] w-auto h-auto block select-none pointer-events-none"
@@ -655,11 +693,8 @@ const LensOverlayModal: React.FC<LensOverlayModalProps> = ({
                     )}
 
                     {/* AR Overlays Layer (rendered directly matching image bounding boxes) */}
-                    {!isLoading && showTranslated && blocks.map((block, idx) => {
-                        const isFlipped = !!flippedBlocks[idx];
+                    {!isLoading && showTranslated && memoizedBlockLayouts.map(({ idx, isFlipped, text, layout }) => {
                         const isSelected = selectedBlockIdx === idx;
-                        const text = isFlipped ? block.sourceText : block.translatedText;
-                        const layout = computeBlockLayout(block, text, fontSizeScale);
 
                         return (
                             <div

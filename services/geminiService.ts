@@ -47,8 +47,9 @@ export const translateTextStream = async (
             contents: userPrompt,
             config: {
                 systemInstruction,
-                // Disable thinking for faster. The thinking switch has been modified to support Gemini 3.X and Gemma 4: "minimal"/"low"/"medium"/"high".
-                thinking_level: "minimal"
+                abortSignal: signal,
+                // Disable thinking for faster translation latency
+                thinkingConfig: { thinkingBudget: 0 }
             }
         });
         
@@ -70,7 +71,7 @@ export const translateTextStream = async (
         if (error instanceof DOMException && error.name === 'AbortError') {
             throw error;
         }
-        throw new Error('Gemini API request failed.');
+        throw error instanceof Error ? error : new Error('Gemini API request failed.');
     }
 };
 
@@ -149,7 +150,7 @@ CRITICAL TARGET LANGUAGE: "${targetLang}".
         if (error instanceof SyntaxError) {
             throw new Error('Failed to parse the response from the Gemini API. The response was not valid JSON.');
         }
-        throw new Error('Gemini API request for image translation failed.');
+        throw error instanceof Error ? error : new Error('Gemini API request for image translation failed.');
     }
 };
 
@@ -349,7 +350,8 @@ export const transcribeAudioGemini = async (
     try {
         const response = await ai.models.generateContent({
             model: modelName,
-            contents: { parts: [audioPart, { text: prompt }] }
+            contents: { parts: [audioPart, { text: prompt }] },
+            config: signal ? { abortSignal: signal } : undefined
         });
 
         if (signal?.aborted) {
@@ -363,6 +365,6 @@ export const transcribeAudioGemini = async (
          if (error instanceof DOMException && error.name === 'AbortError') {
             throw error;
         }
-        throw new Error('Gemini API transcription request failed.');
+        throw error instanceof Error ? error : new Error('Gemini API transcription request failed.');
     }
 };

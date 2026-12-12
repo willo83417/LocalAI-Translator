@@ -1,4 +1,4 @@
-import type { ImageLensBlock, ImageLensResult } from '../types';
+import type { ImageLensBlock } from '../types';
 
 /**
  * Parses batch translation output containing numbered items like:

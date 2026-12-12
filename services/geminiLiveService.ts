@@ -64,6 +64,7 @@ export class GeminiLiveService {
     private workletNode: AudioWorkletNode | null = null;
     private workletUrl: string | null = null;
     private callbacks: GeminiLiveServiceCallbacks;
+    private sessionId: number = 0;
     
     // Playback state
     private enableAudioPlayback: boolean = false;
@@ -99,6 +100,10 @@ export class GeminiLiveService {
             throw new Error('Gemini API Key is required for Live Translate.');
         }
 
+        // Ensure any previous session resources are cleaned up before starting a new one
+        this.cleanup();
+        const activeSessionId = ++this.sessionId;
+
         const options: GeminiLiveStartOptions = typeof optionsOrVoiceName === 'string'
             ? { voiceName: optionsOrVoiceName }
             : optionsOrVoiceName;
@@ -129,7 +134,7 @@ export class GeminiLiveService {
                     useTranslationConfig,
                     vadSilenceDurationMs: options.vadSilenceDurationMs
                 });
-                this.startMicrophone();
+                this.startMicrophone(activeSessionId);
                 if (this.callbacks.onOpen) {
                     this.callbacks.onOpen();
                 }
@@ -160,6 +165,7 @@ export class GeminiLiveService {
             };
 
             this.ws.onclose = (event) => {
+                if (this.sessionId !== activeSessionId) return;
                 console.log('Live WS Closed:', event.reason);
                 this.cleanup();
                 this.updateStatus('disconnected');
@@ -248,10 +254,10 @@ export class GeminiLiveService {
         this.ws.send(JSON.stringify({ setup: setupPayload }));
     }
 
-    private async startMicrophone(): Promise<void> {
+    private async startMicrophone(activeSessionId: number): Promise<void> {
         try {
             // 1. Get media stream
-            this.micStream = await navigator.mediaDevices.getUserMedia({
+            const stream = await navigator.mediaDevices.getUserMedia({
                 audio: {
                     channelCount: 1,
                     echoCancellation: true,
@@ -260,20 +266,42 @@ export class GeminiLiveService {
                 }
             });
 
+            if (this.sessionId !== activeSessionId || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+                stream.getTracks().forEach(track => track.stop());
+                return;
+            }
+            this.micStream = stream;
+
             // 2. Setup AudioContext at 16000Hz (downsampling on capture natively)
             const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-            this.inputAudioCtx = new AudioContextClass({ sampleRate: 16000 });
-            
-            const source = this.inputAudioCtx.createMediaStreamSource(this.micStream);
-            
-            // Define AudioWorkletProcessor inside blob to load dynamically without separate files
+            const audioCtx = new AudioContextClass({ sampleRate: 16000 });
+            this.inputAudioCtx = audioCtx;
+
+            const source = audioCtx.createMediaStreamSource(stream);
+
+            // Batch 2048 samples (~128ms at 16kHz) inside the AudioWorklet to avoid ~125 WS sends/sec
             const workletCode = `
                 class AudioProcessor extends AudioWorkletProcessor {
-                    process(inputs, outputs, parameters) {
+                    constructor() {
+                        super();
+                        this._buffer = new Float32Array(2048);
+                        this._fill = 0;
+                    }
+                    process(inputs) {
                         const input = inputs[0];
-                        if (input && input[0]) {
-                            const inputData = input[0];
-                            this.port.postMessage(inputData);
+                        const channel = input && input[0];
+                        if (!channel || channel.length === 0) return true;
+                        let offset = 0;
+                        while (offset < channel.length) {
+                            const take = Math.min(this._buffer.length - this._fill, channel.length - offset);
+                            this._buffer.set(channel.subarray(offset, offset + take), this._fill);
+                            this._fill += take;
+                            offset += take;
+                            if (this._fill === this._buffer.length) {
+                                const chunk = this._buffer.slice();
+                                this.port.postMessage(chunk.buffer, [chunk.buffer]);
+                                this._fill = 0;
+                            }
                         }
                         return true;
                     }
@@ -282,15 +310,21 @@ export class GeminiLiveService {
             `;
 
             const blob = new Blob([workletCode], { type: 'application/javascript' });
-            this.workletUrl = URL.createObjectURL(blob);
-            await this.inputAudioCtx.audioWorklet.addModule(this.workletUrl);
-            
-            this.workletNode = new AudioWorkletNode(this.inputAudioCtx, 'audio-processor');
-            
-            this.workletNode.port.onmessage = (event) => {
-                if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+            const workletUrl = URL.createObjectURL(blob);
+            this.workletUrl = workletUrl;
+            await audioCtx.audioWorklet.addModule(workletUrl);
 
-                const inputData = event.data as Float32Array;
+            if (this.sessionId !== activeSessionId || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+                this.cleanup();
+                return;
+            }
+
+            this.workletNode = new AudioWorkletNode(audioCtx, 'audio-processor');
+
+            this.workletNode.port.onmessage = (event) => {
+                if (this.sessionId !== activeSessionId || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+                const inputData = event.data instanceof ArrayBuffer ? new Float32Array(event.data) : (event.data as Float32Array);
                 const pcmBuffer = this.floatTo16BitPCM(inputData);
                 const base64Audio = this.arrayBufferToBase64(pcmBuffer);
 
@@ -311,11 +345,12 @@ export class GeminiLiveService {
             };
 
             source.connect(this.workletNode);
-            this.workletNode.connect(this.inputAudioCtx.destination);
-            
+            this.workletNode.connect(audioCtx.destination);
+
             this.updateStatus('listening');
 
         } catch (err: any) {
+            if (this.sessionId !== activeSessionId) return;
             console.error('Microphone error in Live Translate:', err);
             if (this.callbacks.onError) {
                 this.callbacks.onError(`Microphone error: ${err.message || err}`);
@@ -415,7 +450,7 @@ export class GeminiLiveService {
 
         // Create buffer for output (24kHz typically from Gemini)
         const audioBuffer = this.outputAudioCtx.createBuffer(1, chunk.length, this.playbackSampleRate);
-        audioBuffer.copyToChannel(chunk, 0);
+        audioBuffer.copyToChannel(chunk as Float32Array<ArrayBuffer>, 0);
 
         const source = this.outputAudioCtx.createBufferSource();
         source.buffer = audioBuffer;
@@ -458,6 +493,9 @@ export class GeminiLiveService {
     }
 
     private cleanup(): void {
+        // Invalidate any in-flight async microphone setup
+        this.sessionId++;
+
         // Stop audio playback
         this.stopPlayback();
 
@@ -472,6 +510,8 @@ export class GeminiLiveService {
         // Stop microphone nodes
         if (this.workletNode) {
             try {
+                this.workletNode.port.onmessage = null;
+                this.workletNode.port.close();
                 this.workletNode.disconnect();
             } catch (e) {}
             this.workletNode = null;
@@ -494,9 +534,13 @@ export class GeminiLiveService {
             this.micStream = null;
         }
 
-        // Close WebSocket
+        // Close WebSocket without triggering stale onclose callbacks
         if (this.ws) {
             try {
+                this.ws.onopen = null;
+                this.ws.onmessage = null;
+                this.ws.onerror = null;
+                this.ws.onclose = null;
                 this.ws.close();
             } catch (e) {}
             this.ws = null;
@@ -516,13 +560,13 @@ export class GeminiLiveService {
     }
 
     private arrayBufferToBase64(buffer: ArrayBuffer): string {
-        let binary = '';
         const bytes = new Uint8Array(buffer);
-        const len = bytes.byteLength;
-        for (let i = 0; i < len; i++) {
-            binary += String.fromCharCode(bytes[i]);
+        const chunkSize = 0x8000;
+        const parts: string[] = [];
+        for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+            parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
         }
-        return window.btoa(binary);
+        return window.btoa(parts.join(''));
     }
 
     private base64ToArrayBuffer(base64: string): ArrayBuffer {

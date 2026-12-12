@@ -1,4 +1,4 @@
-import { env, ModelRegistry } from '@huggingface/transformers';
+import { env } from '@huggingface/transformers';
 
 // --- Cache Configuration ---
 // Configure transformers.js to use WebGPU and the browser's cache.
@@ -72,7 +72,7 @@ export const checkAsrModelCacheStatus = async (modelId: string, quantization?: a
  * Deletes the entire transformers.js ASR model cache from the browser.
  */
 export const clearAsrCache = async (): Promise<void> => {
-    if (!('caches' in window)) return;
+    if (!('caches' in self)) return;
 
     try {
         // transformers.js v4 uses different cache names, commonly "transformers-cache"
@@ -110,60 +110,66 @@ export const processAudioForTranscription = async (
     
     const audioBlobArrayBuffer = await audioBlob.arrayBuffer();
     const tempAudioContext = new AudioContext();
-    const decodedAudioBuffer = await tempAudioContext.decodeAudioData(audioBlobArrayBuffer);
-    
-    let monoChannelData: Float32Array;
-    if (decodedAudioBuffer.numberOfChannels > 1) {
-        monoChannelData = new Float32Array(decodedAudioBuffer.length);
-        for (let i = 0; i < decodedAudioBuffer.length; i++) {
-            let mixed = 0;
-            for (let channel = 0; channel < decodedAudioBuffer.numberOfChannels; channel++) {
-                mixed += decodedAudioBuffer.getChannelData(channel)[i];
+    try {
+        const decodedAudioBuffer = await tempAudioContext.decodeAudioData(audioBlobArrayBuffer);
+
+        let monoChannelData: Float32Array<ArrayBuffer>;
+        if (decodedAudioBuffer.numberOfChannels > 1) {
+            const numChannels = decodedAudioBuffer.numberOfChannels;
+            const channelArrays: Float32Array[] = [];
+            for (let channel = 0; channel < numChannels; channel++) {
+                channelArrays.push(decodedAudioBuffer.getChannelData(channel));
             }
-            monoChannelData[i] = mixed / decodedAudioBuffer.numberOfChannels;
+            monoChannelData = new Float32Array(decodedAudioBuffer.length);
+            for (let i = 0; i < decodedAudioBuffer.length; i++) {
+                let mixed = 0;
+                for (let channel = 0; channel < numChannels; channel++) {
+                    mixed += channelArrays[channel][i];
+                }
+                monoChannelData[i] = mixed / numChannels;
+            }
+        } else {
+            monoChannelData = decodedAudioBuffer.getChannelData(0) as Float32Array<ArrayBuffer>;
         }
-    } else {
-        monoChannelData = decodedAudioBuffer.getChannelData(0);
+
+        const targetSampleRate = 16000;
+
+        const monoBuffer = tempAudioContext.createBuffer(1, monoChannelData.length, decodedAudioBuffer.sampleRate);
+        monoBuffer.copyToChannel(monoChannelData, 0);
+
+        const offlineContext = new OfflineAudioContext(
+            1,
+            Math.ceil(monoBuffer.duration * targetSampleRate),
+            targetSampleRate
+        );
+
+        const bufferSource = offlineContext.createBufferSource();
+        bufferSource.buffer = monoBuffer;
+
+        let lastNode: AudioNode = bufferSource;
+
+        if (noiseSuppression) {
+            const highpassFilter = offlineContext.createBiquadFilter();
+            highpassFilter.type = 'highpass';
+            highpassFilter.frequency.value = 100; // Cut off frequencies below 100Hz
+            lastNode.connect(highpassFilter);
+            lastNode = highpassFilter;
+        }
+
+        if (gain && gain !== 1.0) {
+            const gainNode = offlineContext.createGain();
+            gainNode.gain.value = gain;
+            lastNode.connect(gainNode);
+            lastNode = gainNode;
+        }
+
+        lastNode.connect(offlineContext.destination);
+
+        bufferSource.start();
+
+        const resampledAudioBuffer = await offlineContext.startRendering();
+        return resampledAudioBuffer.getChannelData(0);
+    } finally {
+        await tempAudioContext.close().catch(() => {});
     }
-    
-    const targetSampleRate = 16000;
-    
-    const monoBuffer = tempAudioContext.createBuffer(1, monoChannelData.length, decodedAudioBuffer.sampleRate);
-    monoBuffer.copyToChannel(monoChannelData, 0);
-
-    const offlineContext = new OfflineAudioContext(
-        1,
-        Math.ceil(monoBuffer.duration * targetSampleRate),
-        targetSampleRate
-    );
-    
-    const bufferSource = offlineContext.createBufferSource();
-    bufferSource.buffer = monoBuffer;
-
-    let lastNode: AudioNode = bufferSource;
-
-    if (noiseSuppression) {
-        const highpassFilter = offlineContext.createBiquadFilter();
-        highpassFilter.type = 'highpass';
-        highpassFilter.frequency.value = 100; // Cut off frequencies below 100Hz
-        lastNode.connect(highpassFilter);
-        lastNode = highpassFilter;
-    }
-
-    if (gain && gain !== 1.0) {
-        const gainNode = offlineContext.createGain();
-        gainNode.gain.value = gain;
-        lastNode.connect(gainNode);
-        lastNode = gainNode;
-    }
-
-    lastNode.connect(offlineContext.destination);
-    
-    bufferSource.start();
-    
-    const resampledAudioBuffer = await offlineContext.startRendering();
-    
-    await tempAudioContext.close();
-    
-    return resampledAudioBuffer.getChannelData(0);
 };

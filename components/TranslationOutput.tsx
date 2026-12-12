@@ -5,6 +5,9 @@ import { LANGUAGES, OFFLINE_MODELS, OFFLINE_MODELS_TS } from '../constants';
 import LanguageSelector from './LanguageSelector';
 import { FemaleVoiceIcon, MaleVoiceIcon, CopyIcon, HistoryIcon, MaximizeIcon, FlipScreenIcon, XIcon, SpeakerIcon, MicrophoneIcon } from './icons';
 
+const TARGET_LANGUAGES = LANGUAGES.filter(l => l.code !== 'auto');
+const ALL_OFFLINE_MODELS = [...OFFLINE_MODELS, ...OFFLINE_MODELS_TS];
+
 interface TranslationOutputProps {
     translatedText: string;
     targetLang: Language;
@@ -55,7 +58,7 @@ const TranslationOutput: React.FC<TranslationOutputProps> = ({
 
     const handleCopy = () => {
         if (translatedText) {
-            navigator.clipboard.writeText(translatedText);
+            navigator.clipboard.writeText(translatedText).catch(() => {});
         }
     };
     
@@ -69,7 +72,7 @@ const TranslationOutput: React.FC<TranslationOutputProps> = ({
             return t('translationOutput.modeOnline', { provider: providerName });
         }
         
-        const model = [...OFFLINE_MODELS, ...OFFLINE_MODELS_TS].find(m => m.value === offlineModelName);
+        const model = ALL_OFFLINE_MODELS.find(m => m.value === offlineModelName);
         const modelDisplayName = model ? model.name.split(' ')[0] : '';
 
         if (isOfflineModelInitializing) {
@@ -92,7 +95,7 @@ const TranslationOutput: React.FC<TranslationOutputProps> = ({
                     <LanguageSelector
                         selectedLang={targetLang}
                         setSelectedLang={setTargetLang}
-                        languages={LANGUAGES.filter(l => l.code !== 'auto')}
+                        languages={TARGET_LANGUAGES}
                     />
                     <button onClick={onExpandText} disabled={!translatedText} className="p-2 rounded-full hover:bg-gray-100 transition-colors text-gray-500 disabled:text-gray-300 disabled:cursor-not-allowed" aria-label={t('translationOutput.expandText', 'Expand Text')}>
                         <MaximizeIcon />

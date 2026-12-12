@@ -9,19 +9,32 @@ import {
     Message,
     hasGlobalLiteRtLmPromise,
     getGlobalLiteRtLmPromise,
-    getOrLoadGlobalLiteRtLm,
     hasGlobalLiteRtLm,
-    LiteRtLm
 } from '@litert-lm/core';
 
 let engine: Engine | null = null;
 let conversation: Conversation | null = null;
 let currentTaskAbortController: AbortController | null = null;
-let currentModelSource: string | null = null;
 let currentOptions: any = null;
 
 let isTranscribing = false;
 let transcribeQueue: any[] = [];
+
+const extractTextFromContent = (content: any, onText?: (text: string) => void): string => {
+    let text = '';
+    if (Array.isArray(content)) {
+        for (const item of content) {
+            if (item.type === 'text') {
+                text += item.text;
+                onText?.(item.text);
+            }
+        }
+    } else if (typeof content === 'string') {
+        text += content;
+        onText?.(content);
+    }
+    return text;
+};
 
 const createConversationWithOptions = async (eng: Engine, opts?: any, systemPrompt?: string) => {
     const { maxTokens = 2048, topK, temperature, randomSeed } = opts || {};
@@ -121,15 +134,15 @@ const handleInit = async (payload: any) => {
     }
     initInProgress = true;
     const { modelBlob, modelSource, options } = payload;
-    currentModelSource = modelSource;
     currentOptions = options;
-    
+
+    if (conversation) {
+        releaseConversation(conversation);
+        conversation = null;
+    }
     if (engine) {
         await engine.delete();
         engine = null;
-    }
-    if (conversation) {
-        conversation = null;
     }
 
     try {
@@ -141,7 +154,7 @@ const handleInit = async (payload: any) => {
 
         const { maxTokens = 2048, maxNumImages = 0, supportAudio = false } = options || {};
 
-        let modelData: Blob | File | null = null;
+        let modelData: Blob | File;
         let fileObj: File | null = null;
 
         // Maintain OPFS streaming loading: retrieves File from OPFS so @litert-lm/core streams via BlobDataStreamWrapper
@@ -187,21 +200,8 @@ const handleInit = async (payload: any) => {
             }
         };
 
-        try {
-            engine = await Engine.create(engineSettings);
-        } catch (createErr: any) {
-            const errStr = createErr?.message || String(createErr);
-            if (hasAudio && engineSettings.audioBackend !== Backend.CPU && errStr.includes('Audio backend constraint mismatch')) {
-                console.warn('Audio backend constraint mismatch, automatically falling back to Backend.CPU for audio...');
-                engineSettings.audioBackend = Backend.CPU;
-                engine = await Engine.create(engineSettings);
-            } else {
-                throw createErr;
-            }
-        }
+        engine = await Engine.create(engineSettings);
 
-        conversation = await createConversationWithOptions(engine, currentOptions);
-        
         self.postMessage({ type: 'init_done', payload: { modelIdentifier: modelSource } });
 
     } catch (error) {
@@ -219,7 +219,7 @@ const handleInit = async (payload: any) => {
 const handleUnload = async () => {
     transcribeQueue = [];
     if (conversation) {
-        conversation.cancel();
+        releaseConversation(conversation);
         conversation = null;
     }
     if (engine) {
@@ -299,17 +299,9 @@ const performTranslation = async (text: string, sourceLang: string, targetLang: 
                     if (signal.aborted) {
                         break;
                     }
-                    if (Array.isArray(chunk.content)) {
-                        for (const item of chunk.content) {
-                            if (item.type === 'text') {
-                                fullText += item.text;
-                                self.postMessage({ type: 'translation_chunk', payload: { chunk: item.text } });
-                            }
-                        }
-                    } else if (typeof chunk.content === 'string') {
-                        fullText += chunk.content;
-                        self.postMessage({ type: 'translation_chunk', payload: { chunk: chunk.content } });
-                    }
+                    fullText += extractTextFromContent(chunk.content, (textChunk) => {
+                        self.postMessage({ type: 'translation_chunk', payload: { chunk: textChunk } });
+                    });
                 }
                 if (!signal.aborted) {
                     signal.removeEventListener('abort', handleAbort);
@@ -320,16 +312,8 @@ const performTranslation = async (text: string, sourceLang: string, targetLang: 
             } else {
                 const response = await activeConv.sendMessage(userPromptText);
                 if (signal.aborted) return;
-                
-                if (Array.isArray(response.content)) {
-                    for (const item of response.content) {
-                        if (item.type === 'text') {
-                            fullText += item.text;
-                        }
-                    }
-                } else if (typeof response.content === 'string') {
-                    fullText += response.content;
-                }
+
+                fullText += extractTextFromContent(response.content);
                 signal.removeEventListener('abort', handleAbort);
                 releaseConversation(activeConv);
                 if (conversation === activeConv) conversation = null;
@@ -345,95 +329,89 @@ const performTranslation = async (text: string, sourceLang: string, targetLang: 
 };
 
 const handleExtractText = async (payload: any) => {
-    if (!engine) {
-        throw new Error('Offline model not initialized.');
-    }
-
-    if (currentTaskAbortController) {
-        currentTaskAbortController.abort();
-        currentTaskAbortController = null;
-    }
-    if (conversation) {
-        releaseConversation(conversation);
-        conversation = null;
-    }
-
-    currentTaskAbortController = new AbortController();
-    const signal = currentTaskAbortController.signal;
-
     const { imageBitmap, imageBlob } = payload;
     let finalImageBlob: Blob | null = null;
+    try {
+        if (!engine) {
+            throw new Error('Offline model not initialized.');
+        }
 
-    if (imageBlob instanceof Blob) {
-        finalImageBlob = imageBlob;
-    } else if (imageBitmap) {
-        const canvas = new OffscreenCanvas(imageBitmap.width, imageBitmap.height);
-        const ctx = canvas.getContext('2d') as OffscreenCanvasRenderingContext2D;
-        ctx.drawImage(imageBitmap, 0, 0);
-        finalImageBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.95 });
-        imageBitmap.close();
-    }
+        if (currentTaskAbortController) {
+            currentTaskAbortController.abort();
+            currentTaskAbortController = null;
+        }
+        if (conversation) {
+            releaseConversation(conversation);
+            conversation = null;
+        }
 
-    if (!finalImageBlob) {
-        throw new Error('No valid image data provided for extractText.');
-    }
+        currentTaskAbortController = new AbortController();
+        const signal = currentTaskAbortController.signal;
 
-    const SYSTEM_OCR_PROMPT = `You are an expert OCR vision assistant. Your sole task is to extract all text accurately from the image. Output ONLY the extracted text. Do not provide explanations, notes, commentary, or greetings.`;
-    const promptText = `Extract all text from the following image. Return only the extracted text without any extra comments or explanations.`;
-    const message: Message = {
-        role: 'user',
-        content: [
-            { type: 'text', text: promptText },
-            { type: 'image', data: finalImageBlob }
-        ]
-    };
+        if (imageBlob instanceof Blob) {
+            finalImageBlob = imageBlob;
+        } else if (imageBitmap) {
+            const canvas = new OffscreenCanvas(imageBitmap.width, imageBitmap.height);
+            const ctx = canvas.getContext('2d') as OffscreenCanvasRenderingContext2D;
+            ctx.drawImage(imageBitmap, 0, 0);
+            finalImageBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.95 });
+        }
 
-    conversation = await createConversationWithOptions(engine, currentOptions, SYSTEM_OCR_PROMPT);
-    if (!conversation) throw new Error('Failed to create LiteRT-LM conversation for image extraction.');
-    const activeConv = conversation;
+        if (!finalImageBlob) {
+            throw new Error('No valid image data provided for extractText.');
+        }
 
-    return new Promise<void>(async (resolve, reject) => {
-        const handleAbort = () => {
-            releaseConversation(activeConv);
-            if (conversation === activeConv) conversation = null;
-            reject(new DOMException('Extraction cancelled.', 'AbortError'));
+        const SYSTEM_OCR_PROMPT = `You are an expert OCR vision assistant. Your sole task is to extract all text accurately from the image. Output ONLY the extracted text. Do not provide explanations, notes, commentary, or greetings.`;
+        const promptText = `Extract all text from the following image. Return only the extracted text without any extra comments or explanations.`;
+        const message: Message = {
+            role: 'user',
+            content: [
+                { type: 'text', text: promptText },
+                { type: 'image', data: finalImageBlob }
+            ]
         };
-        signal.addEventListener('abort', handleAbort, { once: true });
 
-        try {
-            self.postMessage({ type: 'extract_text_start' });
-            let fullText = "";
+        conversation = await createConversationWithOptions(engine, currentOptions, SYSTEM_OCR_PROMPT);
+        if (!conversation) throw new Error('Failed to create LiteRT-LM conversation for image extraction.');
+        const activeConv = conversation;
 
-            const responseStream = activeConv.sendMessageStreaming(message);
-            for await (const chunk of responseStream) {
-                if (signal.aborted) break;
-                if (Array.isArray(chunk.content)) {
-                    for (const item of chunk.content) {
-                        if (item.type === 'text') {
-                            fullText += item.text;
-                            self.postMessage({ type: 'extract_text_chunk', payload: { chunk: item.text } });
-                        }
-                    }
-                } else if (typeof chunk.content === 'string') {
-                    fullText += chunk.content;
-                    self.postMessage({ type: 'extract_text_chunk', payload: { chunk: chunk.content } });
+        return await new Promise<void>(async (resolve, reject) => {
+            const handleAbort = () => {
+                releaseConversation(activeConv);
+                if (conversation === activeConv) conversation = null;
+                reject(new DOMException('Extraction cancelled.', 'AbortError'));
+            };
+            signal.addEventListener('abort', handleAbort, { once: true });
+
+            try {
+                self.postMessage({ type: 'extract_text_start' });
+                let fullText = "";
+
+                const responseStream = activeConv.sendMessageStreaming(message);
+                for await (const chunk of responseStream) {
+                    if (signal.aborted) break;
+                    fullText += extractTextFromContent(chunk.content, (textChunk) => {
+                        self.postMessage({ type: 'extract_text_chunk', payload: { chunk: textChunk } });
+                    });
                 }
-            }
 
-            if (!signal.aborted) {
+                if (!signal.aborted) {
+                    signal.removeEventListener('abort', handleAbort);
+                    releaseConversation(activeConv);
+                    if (conversation === activeConv) conversation = null;
+                    self.postMessage({ type: 'extract_text_done', payload: { text: fullText.trim() } });
+                    resolve();
+                }
+            } catch (error) {
                 signal.removeEventListener('abort', handleAbort);
                 releaseConversation(activeConv);
                 if (conversation === activeConv) conversation = null;
-                self.postMessage({ type: 'extract_text_done', payload: { text: fullText.trim() } });
-                resolve();
+                reject(error);
             }
-        } catch (error) {
-            signal.removeEventListener('abort', handleAbort);
-            releaseConversation(activeConv);
-            if (conversation === activeConv) conversation = null;
-            reject(error);
-        }
-    });
+        });
+    } finally {
+        imageBitmap?.close?.();
+    }
 };
 
 const processTranscribeQueue = async () => {
@@ -504,17 +482,9 @@ const executeTranscribe = async (payload: any) => {
                 const responseStream = activeConv.sendMessageStreaming(message);
                 for await (const chunk of responseStream) {
                     if (signal.aborted) break;
-                    if (Array.isArray(chunk.content)) {
-                        for (const item of chunk.content) {
-                            if (item.type === 'text') {
-                                fullText += item.text;
-                                self.postMessage({ type: 'transcribe_chunk', payload: { chunk: item.text } });
-                            }
-                        }
-                    } else if (typeof chunk.content === 'string') {
-                        fullText += chunk.content;
-                        self.postMessage({ type: 'transcribe_chunk', payload: { chunk: chunk.content } });
-                    }
+                    fullText += extractTextFromContent(chunk.content, (textChunk) => {
+                        self.postMessage({ type: 'transcribe_chunk', payload: { chunk: textChunk } });
+                    });
                 }
                 if (!signal.aborted) {
                     signal.removeEventListener('abort', handleAbort);
@@ -526,16 +496,7 @@ const executeTranscribe = async (payload: any) => {
             } else {
                 const response = await activeConv.sendMessage(message);
                 if (signal.aborted) return;
-                let fullText = "";
-                if (Array.isArray(response.content)) {
-                    for (const item of response.content) {
-                        if (item.type === 'text') {
-                            fullText += item.text;
-                        }
-                    }
-                } else if (typeof response.content === 'string') {
-                    fullText += response.content;
-                }
+                const fullText = extractTextFromContent(response.content);
                 signal.removeEventListener('abort', handleAbort);
                 releaseConversation(activeConv);
                 if (conversation === activeConv) conversation = null;

@@ -1,35 +1,6 @@
 import type { BoxType, EsearchOCROutput, EsearchOCRItem, ImageLensBlock } from '../types';
 
 /**
- * Calculates the bounding box encompassing an array of 4-point OCR boxes.
- */
-export function mergeBoxes(boxes: BoxType[]): BoxType {
-    if (boxes.length === 0) {
-        return [[0, 0], [0, 0], [0, 0], [0, 0]];
-    }
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-
-    for (const box of boxes) {
-        for (const [x, y] of box) {
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y < minY) minY = y;
-            if (y > maxY) maxY = y;
-        }
-    }
-
-    return [
-        [minX, minY],
-        [maxX, minY],
-        [maxX, maxY],
-        [minX, maxY]
-    ];
-}
-
-/**
  * Converts a 4-point OCR pixel bounding box into normalized [ymin, xmin, ymax, xmax] (0..1000)
  */
 export function boxToNormalized2d(
@@ -136,7 +107,7 @@ function buildSmartLensBlocksFromSrc(
     const horizontalRects = validRects.filter(r => !r.isVertical);
     const verticalRects = validRects.filter(r => r.isVertical);
 
-    const results: { text: string; box: BoxType; isVertical: boolean; sortKeyY: number; sortKeyX: number }[] = [];
+    const results: { text: string; box: BoxType; isVertical: boolean }[] = [];
 
     // --- Process Horizontal Rects ---
     if (horizontalRects.length > 0) {
@@ -277,9 +248,7 @@ function buildSmartLensBlocksFromSrc(
                     [maxX, maxY],
                     [minX, maxY]
                 ],
-                isVertical: false,
-                sortKeyY: minY,
-                sortKeyX: minX
+                isVertical: false
             });
         }
     }
@@ -347,14 +316,12 @@ function buildSmartLensBlocksFromSrc(
                     [maxX, maxY],
                     [minX, maxY]
                 ],
-                isVertical: true,
-                sortKeyY: minY,
-                sortKeyX: -maxX
+                isVertical: true
             });
         }
     }
 
-    return results.map(({ text, box, isVertical }) => ({ text, box, isVertical }));
+    return results;
 }
 
 /**

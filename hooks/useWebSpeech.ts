@@ -13,7 +13,20 @@ interface UseWebSpeechOptions {
 const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
 
 import { normalizeWebSpeechLang, getFallbackWebSpeechLang } from '../utils/speechUtils';
-export { normalizeWebSpeechLang, getFallbackWebSpeechLang };
+
+// Module-level cached FluidVAD WASM buffer to avoid re-fetching on every recognition start
+let cachedFluidVadWasmPromise: Promise<ArrayBuffer> | null = null;
+function getFluidVadWasmBuffer(): Promise<ArrayBuffer> {
+    if (!cachedFluidVadWasmPromise) {
+        cachedFluidVadWasmPromise = fetch(fluidvadWasmUrl)
+            .then(res => res.arrayBuffer())
+            .catch(err => {
+                cachedFluidVadWasmPromise = null;
+                throw err;
+            });
+    }
+    return cachedFluidVadWasmPromise;
+}
 
 // Detect mobile environments (Android / iOS) where mic hardware access is strictly exclusive
 const isMobileDevice = typeof navigator !== 'undefined' && 
@@ -92,19 +105,30 @@ export const useWebSpeech = ({ onResult, onError, onStart, onEnd }: UseWebSpeech
     const audioContextRef = useRef<AudioContext | null>(null);
     const mediaStreamRef = useRef<MediaStream | null>(null);
     const workletNodeRef = useRef<AudioWorkletNode | null>(null);
+    const vadInstanceRef = useRef<any | null>(null);
+    const vadSessionIdRef = useRef(0);
     const fallbackSilenceTimerRef = useRef<NodeJS.Timeout | null>(null);
 
     // Stop and teardown FluidVAD audio pipeline
     const stopFluidVad = useCallback(() => {
+        vadSessionIdRef.current++;
         if (fallbackSilenceTimerRef.current) {
             clearTimeout(fallbackSilenceTimerRef.current);
             fallbackSilenceTimerRef.current = null;
         }
         if (workletNodeRef.current) {
             try {
+                workletNodeRef.current.port.onmessage = null;
+                workletNodeRef.current.port.close();
                 workletNodeRef.current.disconnect();
             } catch {}
             workletNodeRef.current = null;
+        }
+        if (vadInstanceRef.current) {
+            try {
+                vadInstanceRef.current.free?.();
+            } catch {}
+            vadInstanceRef.current = null;
         }
         if (mediaStreamRef.current) {
             try {
@@ -163,6 +187,7 @@ export const useWebSpeech = ({ onResult, onError, onStart, onEnd }: UseWebSpeech
         }
 
         stopFluidVad();
+        const sessionId = ++vadSessionIdRef.current;
 
         try {
             const stream = await navigator.mediaDevices.getUserMedia({
@@ -173,6 +198,10 @@ export const useWebSpeech = ({ onResult, onError, onStart, onEnd }: UseWebSpeech
                     autoGainControl: true,
                 }
             });
+            if (vadSessionIdRef.current !== sessionId || isFlushedRef.current) {
+                stream.getTracks().forEach(track => track.stop());
+                return;
+            }
             mediaStreamRef.current = stream;
 
             const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
@@ -213,20 +242,35 @@ export const useWebSpeech = ({ onResult, onError, onStart, onEnd }: UseWebSpeech
             }
 
             await audioContext.audioWorklet.addModule((globalThis as any).fluidVadWorkletUrl);
+            if (vadSessionIdRef.current !== sessionId || isFlushedRef.current) {
+                stopFluidVad();
+                return;
+            }
 
-            const wasmResponse = await fetch(fluidvadWasmUrl);
-            const wasmBuffer = await wasmResponse.arrayBuffer();
+            const wasmBuffer = await getFluidVadWasmBuffer();
+            if (vadSessionIdRef.current !== sessionId || isFlushedRef.current) {
+                stopFluidVad();
+                return;
+            }
+
             // Configure VAD: 1.5s silence duration gives plenty of breathing room across pauses
             const vad = await createVad(
                 { threshold: 0.5, minSilenceDuration: 1.5, maxSpeechDuration: 30, speechPadding: 0.3 },
-                { wasm: wasmBuffer }
+                { wasm: wasmBuffer.slice(0) }
             );
+            if (vadSessionIdRef.current !== sessionId || isFlushedRef.current) {
+                try { (vad as any).free?.(); } catch {}
+                stopFluidVad();
+                return;
+            }
+            vadInstanceRef.current = vad;
 
             const source = audioContext.createMediaStreamSource(stream);
             const processor = new AudioWorkletNode(audioContext, "fluidvad-processor");
             workletNodeRef.current = processor;
 
             processor.port.onmessage = (e) => {
+                if (vadSessionIdRef.current !== sessionId) return;
                 const samples = new Float32Array(e.data);
                 const events = vad.push(samples);
 
@@ -248,6 +292,7 @@ export const useWebSpeech = ({ onResult, onError, onStart, onEnd }: UseWebSpeech
             processor.connect(audioContext.destination);
         } catch (err) {
             console.warn('[FluidVAD] Could not initialize FluidVAD on mic stream, using fallback silence detector:', err);
+            stopFluidVad();
         }
     }, [stopFluidVad, flushAsFinal]);
 
@@ -409,10 +454,15 @@ export const useWebSpeech = ({ onResult, onError, onStart, onEnd }: UseWebSpeech
 
         return () => {
             shouldRestart.current = false;
+            isFlushedRef.current = true;
             if (restartTimeoutRef.current) {
                 clearTimeout(restartTimeoutRef.current);
                 restartTimeoutRef.current = null;
             }
+            recognition.onstart = null;
+            recognition.onend = null;
+            recognition.onerror = null;
+            recognition.onresult = null;
             try {
                 recognition.stop();
             } catch {}

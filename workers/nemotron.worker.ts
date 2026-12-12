@@ -1,7 +1,6 @@
-// Polyfill SharedArrayBuffer if not defined in worker scope
-if (typeof (globalThis as any).SharedArrayBuffer === 'undefined') {
-    (globalThis as any).SharedArrayBuffer = ArrayBuffer;
-}
+import { ensureSharedArrayBufferPolyfill, trimTrailingSilence } from './workerUtils';
+
+ensureSharedArrayBufferPolyfill();
 
 import type * as OrtType from 'onnxruntime-web/webgpu';
 import { toTraditionalChinese, isTraditionalChinese } from '../utils/chineseConverter';
@@ -394,7 +393,6 @@ class NativeNemotronEngine {
     private lastProcessedIndex = 0;
     private lastEmittedPartial = '';
     private lastPartialPostTime = 0;
-    private lastPreviewTime = 0;
 
     private applyProfile(name: ProfileName) {
         const p = PROFILES[name] || PROFILES.NORMAL;
@@ -647,6 +645,9 @@ class NativeNemotronEngine {
         this.encSession = null;
         this.decSession = null;
         this.jointSession = null;
+        try { this.singleTokenTensor?.dispose?.(); } catch {}
+        try { this.jointEncTensor?.dispose?.(); } catch {}
+        try { this.jointDecTensor?.dispose?.(); } catch {}
         this.singleTokenTensor = null;
         this.jointEncTensor = null;
         this.jointDecTensor = null;
@@ -661,7 +662,6 @@ class NativeNemotronEngine {
         this.lastProcessedIndex = 0;
         this.lastEmittedPartial = '';
         this.lastPartialPostTime = 0;
-        this.lastPreviewTime = 0;
     }
 
     // ─── RNN-T Core Step Functions (Zero-leak strict .dispose()) ───────────────
@@ -687,17 +687,23 @@ class NativeNemotronEngine {
         this.singleTokenBuf[0] = BigInt(token);
         const hIn = new ort.Tensor('float32', s.h, [C.DEC_LAYERS, 1, C.DEC_HID]);
         const cIn = new ort.Tensor('float32', s.c, [C.DEC_LAYERS, 1, C.DEC_HID]);
-        const r = await this.decSession!.run({
-            targets: this.singleTokenTensor!,
-            h_in: hIn,
-            c_in: cIn,
-        });
-        s.h.set(r.h_out.data as Float32Array);
-        s.c.set(r.c_out.data as Float32Array);
-        s.decOut.set(r.decoder_output.data as Float32Array);
-        r.h_out.dispose();
-        r.c_out.dispose();
-        r.decoder_output.dispose();
+        let r: Record<string, OrtType.Tensor> | null = null;
+        try {
+            r = await this.decSession!.run({
+                targets: this.singleTokenTensor!,
+                h_in: hIn,
+                c_in: cIn,
+            });
+            s.h.set(r.h_out.data as Float32Array);
+            s.c.set(r.c_out.data as Float32Array);
+            s.decOut.set(r.decoder_output.data as Float32Array);
+        } finally {
+            try { hIn.dispose(); } catch {}
+            try { cIn.dispose(); } catch {}
+            try { r?.h_out?.dispose?.(); } catch {}
+            try { r?.c_out?.dispose?.(); } catch {}
+            try { r?.decoder_output?.dispose?.(); } catch {}
+        }
         if (perf) perf.decMs += performance.now() - t0;
     }
 
@@ -835,34 +841,42 @@ class NativeNemotronEngine {
             for (let b = 0; b < B; b++) decBuf.set(beams[b].decOut, b * C.DEC_HID);
 
             const jt0 = performance.now();
-            const jr = await this.jointSession!.run({
-                encoder_output: new ort.Tensor('float32', encBuf, [B, 1, C.D_MODEL]),
-                decoder_output: new ort.Tensor('float32', decBuf, [B, 1, C.DEC_HID]),
-            });
-            const allLogits = jr.joint_output.data as Float32Array;
-            if (perf) perf.jointMs += performance.now() - jt0;
-
+            const encTensor = new ort.Tensor('float32', encBuf, [B, 1, C.D_MODEL]);
+            const decTensor = new ort.Tensor('float32', decBuf, [B, 1, C.DEC_HID]);
+            let jr: Record<string, OrtType.Tensor> | null = null;
             const candidates: BeamHyp[] = [];
             const pd: Array<{ beam: BeamHyp; token: number; hi: Float32Array; ci: Float32Array }> = [];
 
-            for (let b = 0; b < B; b++) {
-                const off = b * C.VOCAB;
-                const logits = allLogits.subarray(off, off + C.VOCAB);
-                const top = this.topK(logits, bw, C.BLANK);
+            try {
+                jr = await this.jointSession!.run({
+                    encoder_output: encTensor,
+                    decoder_output: decTensor,
+                });
+                const allLogits = jr.joint_output.data as Float32Array;
+                if (perf) perf.jointMs += performance.now() - jt0;
 
-                for (const { idx, logProb } of top) {
-                    const nb = toBeam(beams[b]);
-                    nb.emitted.push(idx);
-                    nb.score += logProb;
-                    pd.push({ beam: nb, token: idx, hi: beams[b].h, ci: beams[b].c });
-                    candidates.push(nb);
+                for (let b = 0; b < B; b++) {
+                    const off = b * C.VOCAB;
+                    const logits = allLogits.subarray(off, off + C.VOCAB);
+                    const top = this.topK(logits, bw, C.BLANK);
+
+                    for (const { idx, logProb } of top) {
+                        const nb = toBeam(beams[b]);
+                        nb.emitted.push(idx);
+                        nb.score += logProb;
+                        pd.push({ beam: nb, token: idx, hi: beams[b].h, ci: beams[b].c });
+                        candidates.push(nb);
+                    }
+
+                    const bb = toBeam(beams[b]);
+                    bb.score += logits[C.BLANK] - C.BLANK_PENALTY;
+                    candidates.push(bb);
                 }
-
-                const bb = toBeam(beams[b]);
-                bb.score += logits[C.BLANK] - C.BLANK_PENALTY;
-                candidates.push(bb);
+            } finally {
+                try { encTensor.dispose(); } catch {}
+                try { decTensor.dispose(); } catch {}
+                try { jr?.joint_output?.dispose?.(); } catch {}
             }
-            jr.joint_output.dispose();
 
             if (pd.length > 0) {
                 const dt0 = performance.now();
@@ -884,27 +898,37 @@ class NativeNemotronEngine {
                     }
                 }
 
-                const dr = await this.decSession!.run({
-                    targets: new ort.Tensor('int64', tgt, [N, 1]),
-                    h_in: new ort.Tensor('float32', hBuf, [C.DEC_LAYERS, N, hLayer]),
-                    c_in: new ort.Tensor('float32', cBuf, [C.DEC_LAYERS, N, hLayer]),
-                });
+                const tgtTensor = new ort.Tensor('int64', tgt, [N, 1]);
+                const hInTensor = new ort.Tensor('float32', hBuf, [C.DEC_LAYERS, N, hLayer]);
+                const cInTensor = new ort.Tensor('float32', cBuf, [C.DEC_LAYERS, N, hLayer]);
+                let dr: Record<string, OrtType.Tensor> | null = null;
+                try {
+                    dr = await this.decSession!.run({
+                        targets: tgtTensor,
+                        h_in: hInTensor,
+                        c_in: cInTensor,
+                    });
 
-                const hOut = dr.h_out.data as Float32Array;
-                const cOut = dr.c_out.data as Float32Array;
-                const dOut = dr.decoder_output.data as Float32Array;
+                    const hOut = dr.h_out.data as Float32Array;
+                    const cOut = dr.c_out.data as Float32Array;
+                    const dOut = dr.decoder_output.data as Float32Array;
 
-                for (let i = 0; i < N; i++) {
-                    for (let l = 0; l < C.DEC_LAYERS; l++) {
-                        const srcOff = l * N * hLayer + i * hLayer;
-                        pd[i].beam.h.set(hOut.subarray(srcOff, srcOff + hLayer), l * hLayer);
-                        pd[i].beam.c.set(cOut.subarray(srcOff, srcOff + hLayer), l * hLayer);
+                    for (let i = 0; i < N; i++) {
+                        for (let l = 0; l < C.DEC_LAYERS; l++) {
+                            const srcOff = l * N * hLayer + i * hLayer;
+                            pd[i].beam.h.set(hOut.subarray(srcOff, srcOff + hLayer), l * hLayer);
+                            pd[i].beam.c.set(cOut.subarray(srcOff, srcOff + hLayer), l * hLayer);
+                        }
+                        pd[i].beam.decOut.set(dOut.subarray(i * hLayer, (i + 1) * hLayer));
                     }
-                    pd[i].beam.decOut.set(dOut.subarray(i * hLayer, (i + 1) * hLayer));
+                } finally {
+                    try { tgtTensor.dispose(); } catch {}
+                    try { hInTensor.dispose(); } catch {}
+                    try { cInTensor.dispose(); } catch {}
+                    try { dr?.h_out?.dispose?.(); } catch {}
+                    try { dr?.c_out?.dispose?.(); } catch {}
+                    try { dr?.decoder_output?.dispose?.(); } catch {}
                 }
-                dr.h_out.dispose();
-                dr.c_out.dispose();
-                dr.decoder_output.dispose();
                 if (perf) perf.decMs += performance.now() - dt0;
             }
 
@@ -920,39 +944,59 @@ class NativeNemotronEngine {
         s.emitted = best.emitted;
     }
 
-    private runEncoderRaw(length: number, s: RnntState): Promise<Record<string, OrtType.Tensor>> {
+    private async runEncoderRaw(length: number, s: RnntState): Promise<Record<string, OrtType.Tensor>> {
         this.lengthArr[0] = BigInt(length);
         this.cclArr[0] = BigInt(s.ccl);
         this.langArr[0] = BigInt(s.langId);
 
+        const ownsCch = !s.cchTensor;
+        const ownsCct = !s.cctTensor;
         const cchInput = s.cchTensor || new ort.Tensor('float32', s.cch, [1, C.LAYERS, 56, C.D_MODEL]);
         const cctInput = s.cctTensor || new ort.Tensor('float32', s.cct, [1, C.LAYERS, C.D_MODEL, 8]);
 
         if (this.gpuEnc) {
-            const d = (ort.env.webgpu as any).device;
-            const g = this.gpuEnc;
-            d.queue.writeBuffer(g.audio.buf, 0, this.getEncBuf());
-            d.queue.writeBuffer(g.length.buf, 0, this.lengthArr);
-            d.queue.writeBuffer(g.cacheLen.buf, 0, this.cclArr);
-            d.queue.writeBuffer(g.lang.buf, 0, this.langArr);
-            return this.encSession!.run({
-                audio_signal: g.audio.tensor,
-                length: g.length.tensor,
-                cache_last_channel: cchInput,
-                cache_last_time: cctInput,
-                cache_last_channel_len: g.cacheLen.tensor,
-                lang_id: g.lang.tensor,
-            });
+            try {
+                const d = (ort.env.webgpu as any).device;
+                const g = this.gpuEnc;
+                d.queue.writeBuffer(g.audio.buf, 0, this.getEncBuf());
+                d.queue.writeBuffer(g.length.buf, 0, this.lengthArr);
+                d.queue.writeBuffer(g.cacheLen.buf, 0, this.cclArr);
+                d.queue.writeBuffer(g.lang.buf, 0, this.langArr);
+                return await this.encSession!.run({
+                    audio_signal: g.audio.tensor,
+                    length: g.length.tensor,
+                    cache_last_channel: cchInput,
+                    cache_last_time: cctInput,
+                    cache_last_channel_len: g.cacheLen.tensor,
+                    lang_id: g.lang.tensor,
+                });
+            } finally {
+                if (ownsCch) try { cchInput.dispose(); } catch {}
+                if (ownsCct) try { cctInput.dispose(); } catch {}
+            }
         }
 
-        return this.encSession!.run({
-            audio_signal: new ort.Tensor('float32', this.getEncBuf(), [1, this.encIn, C.N_MELS]),
-            length: new ort.Tensor('int64', this.lengthArr, [1]),
-            cache_last_channel: cchInput,
-            cache_last_time: cctInput,
-            cache_last_channel_len: new ort.Tensor('int64', this.cclArr, [1]),
-            lang_id: new ort.Tensor('int64', this.langArr, [1]),
-        });
+        const audioTensor = new ort.Tensor('float32', this.getEncBuf(), [1, this.encIn, C.N_MELS]);
+        const lengthTensor = new ort.Tensor('int64', this.lengthArr, [1]);
+        const cacheLenTensor = new ort.Tensor('int64', this.cclArr, [1]);
+        const langTensor = new ort.Tensor('int64', this.langArr, [1]);
+        try {
+            return await this.encSession!.run({
+                audio_signal: audioTensor,
+                length: lengthTensor,
+                cache_last_channel: cchInput,
+                cache_last_time: cctInput,
+                cache_last_channel_len: cacheLenTensor,
+                lang_id: langTensor,
+            });
+        } finally {
+            try { audioTensor.dispose(); } catch {}
+            try { lengthTensor.dispose(); } catch {}
+            try { cacheLenTensor.dispose(); } catch {}
+            try { langTensor.dispose(); } catch {}
+            if (ownsCch) try { cchInput.dispose(); } catch {}
+            if (ownsCct) try { cctInput.dispose(); } catch {}
+        }
     }
 
     private async encoderStep(
@@ -968,20 +1012,29 @@ class NativeNemotronEngine {
             perf.blocks++;
         }
 
-        const enc = new Float32Array(er.outputs.data as Float32Array);
-        const encT = er.outputs.dims[1];
-        s.ccl = Number((er.cache_last_channel_len_next.data as BigInt64Array)[0]);
+        let enc: Float32Array;
+        let encT: number;
+        let transferredCache = false;
+        try {
+            enc = new Float32Array(er.outputs.data as Float32Array);
+            encT = er.outputs.dims[1];
+            s.ccl = Number((er.cache_last_channel_len_next.data as BigInt64Array)[0]);
 
-        // Dispose CPU outputs immediately
-        try { er.outputs.dispose(); } catch {}
-        try { er.cache_last_channel_len_next.dispose(); } catch {}
-        try { er.encoded_lengths?.dispose?.(); } catch {}
-
-        // Swap GPU-resident cache tensors: dispose old, keep new
-        if (s.cchTensor) try { s.cchTensor.dispose(); } catch {}
-        if (s.cctTensor) try { s.cctTensor.dispose(); } catch {}
-        s.cchTensor = er.cache_last_channel_next;
-        s.cctTensor = er.cache_last_time_next;
+            // Swap GPU-resident cache tensors: dispose old, keep new
+            if (s.cchTensor) try { s.cchTensor.dispose(); } catch {}
+            if (s.cctTensor) try { s.cctTensor.dispose(); } catch {}
+            s.cchTensor = er.cache_last_channel_next;
+            s.cctTensor = er.cache_last_time_next;
+            transferredCache = true;
+        } finally {
+            try { er.outputs?.dispose?.(); } catch {}
+            try { er.cache_last_channel_len_next?.dispose?.(); } catch {}
+            try { er.encoded_lengths?.dispose?.(); } catch {}
+            if (!transferredCache) {
+                try { er.cache_last_channel_next?.dispose?.(); } catch {}
+                try { er.cache_last_time_next?.dispose?.(); } catch {}
+            }
+        }
 
         if (!runDecode) return;
 
@@ -1019,78 +1072,6 @@ class NativeNemotronEngine {
             sess.frames.splice(0, keepFrom - sess.frameOffset);
             sess.frameOffset = keepFrom;
         }
-    }
-
-    /**
-     * Non-destructive speculative lookahead on unconsumed mel frames.
-     * Strictly gated: NEVER runs when remaining < 20 frames or right after a committed block.
-     */
-    private async runSpeculativePreview(sess: StreamingSession, shouldConvertToTraditional: boolean): Promise<string> {
-        const s = sess.state;
-        if (!s || !this.encSession || !this.vocab) return '';
-
-        const remaining = sess.frames.length + sess.frameOffset - sess.consumed;
-        if (remaining < 20) {
-            const committedText = detok(s.emitted, this.vocab).text || '';
-            return shouldConvertToTraditional ? toTraditionalChinese(committedText) : committedText;
-        }
-
-        const t0 = performance.now();
-        this.fillEncBufFromSession(sess);
-        const previewValidNew = Math.min(this.newFrames, remaining + 16);
-        const er = await this.runEncoderRaw(C.CACHE_FRAMES + previewValidNew, s);
-
-        // Dispose ALL temporary preview GPU & CPU outputs so committed s.cchTensor/s.cctTensor stay untouched
-        const enc = new Float32Array(er.outputs.data as Float32Array);
-        const encT = er.outputs.dims[1];
-        try { er.outputs.dispose(); } catch {}
-        try { er.cache_last_channel_next?.dispose?.(); } catch {}
-        try { er.cache_last_time_next?.dispose?.(); } catch {}
-        try { er.cache_last_channel_len_next?.dispose?.(); } catch {}
-        try { er.encoded_lengths?.dispose?.(); } catch {}
-
-        const previewState: RnntState = {
-            langId: s.langId,
-            cch: s.cch,
-            cct: s.cct,
-            cchTensor: null,
-            cctTensor: null,
-            ccl: s.ccl,
-            h: s.h.slice(),
-            c: s.c.slice(),
-            decOut: s.decOut.slice(),
-            emitted: [...s.emitted],
-        };
-
-        await this.greedyDecode(enc, encT, previewState, null);
-        sess.perf.previewMs += performance.now() - t0;
-        sess.perf.previews++;
-
-        const { text } = detok(previewState.emitted, this.vocab);
-        return shouldConvertToTraditional ? toTraditionalChinese(text) : text;
-    }
-
-    /**
-     * Trims trailing silence beyond 0.2s (3200 samples) from the final unconsumed audio slice
-     * so VAD's 1.15s~1.35s silence hangover doesn't trigger extra 690MB encoder blocks at speech-end.
-     */
-    private trimTrailingSilence(samples: Float32Array, threshold: number = 0.006): Float32Array {
-        const win = 800; // 50ms at 16kHz
-        let lastActiveEnd = samples.length;
-        while (lastActiveEnd > 3200) {
-            const start = Math.max(0, lastActiveEnd - win);
-            let sumSq = 0;
-            for (let i = start; i < lastActiveEnd; i++) {
-                const v = samples[i];
-                sumSq += v * v;
-            }
-            if (Math.sqrt(sumSq / (lastActiveEnd - start)) >= threshold) {
-                break;
-            }
-            lastActiveEnd = start;
-        }
-        const paddedEnd = Math.min(samples.length, lastActiveEnd + 3200); // keep 0.2s trailing padding
-        return paddedEnd < samples.length ? samples.subarray(0, paddedEnd) : samples;
     }
 
     // ─── Public Transcription Entrypoint & Queue ───────────────────────────────
@@ -1162,14 +1143,13 @@ class NativeNemotronEngine {
                 this.lastProcessedIndex = 0;
                 this.lastEmittedPartial = '';
                 this.lastPartialPostTime = 0;
-                this.lastPreviewTime = 0;
             }
 
             const finalStartT = isFinal ? performance.now() : 0;
             const sess = this.session;
             const rawNewChunk = audioData.subarray(this.lastProcessedIndex);
             const newChunk = isFinal && rawNewChunk.length > 3200
-                ? this.trimTrailingSilence(rawNewChunk)
+                ? trimTrailingSilence(rawNewChunk, C.SR, 0.006, 0.2)
                 : rawNewChunk;
             this.lastProcessedIndex = audioData.length;
             sess.perf.audioSamples = audioData.length;
@@ -1270,10 +1250,18 @@ class NativeNemotronEngine {
     }
 
     async unload() {
+        this.processingQueue = [];
         await this.releaseAllSessions();
         this.vocab = null;
         this.melFB = null;
         this.win = null;
+        this.beamPools = {};
+        this.encBuf = null;
+        this.batchEnc = new Float32Array(0);
+        this.batchDec = new Float32Array(0);
+        this.batchH = new Float32Array(0);
+        this.batchC = new Float32Array(0);
+        this.batchTgt = new BigInt64Array(0);
         post({ type: 'unloaded', payload: true });
     }
 

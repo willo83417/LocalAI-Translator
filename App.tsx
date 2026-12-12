@@ -19,89 +19,23 @@ import { deleteOcrModelCache } from './utils/db';
 import { filterVoicesForLanguage, normalizeWebSpeechLang, getLanguagePromptDescription } from './utils/speechUtils';
 import { convertOcrToLensBlocks, processOcrResult } from './utils/ocrLensUtils';
 import { translateOfflineLensBlocks } from './services/offlineLensService';
-import type { Language, TranslationHistoryItem, CustomOfflineModel, EsearchOCROutput, EsearchOCRItem, AsrEngineType, NemotronProfile, NemotronBeamWidth, ImageLensResult } from './types';
+import type { Language, TranslationHistoryItem, AsrEngineType, NemotronProfile, NemotronBeamWidth, ImageLensResult } from './types';
 import { LANGUAGES, OFFLINE_MODELS, OFFLINE_MODELS_TS, ASR_MODELS, OCR_MODELS } from './constants';
 import { GeminiLiveService } from './services/geminiLiveService';
 
-interface SpeechRecognition {
-    continuous: boolean;
-    interimResults: boolean;
-    lang: string;
-    onresult: (event: any) => void;
-    onerror: (event: any) => void;
-    onend: () => void;
-    start: () => void;
+interface CustomMediaRecorder {
+    state: 'recording' | 'inactive';
     stop: () => void;
+    mimeType: string;
 }
 
-const SpeechRecognitionImpl = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-
-// Helper function to convert AudioBuffer to a mono WAV Blob
-const audioBufferToWav = (buffer: AudioBuffer): Blob => {
-    // Downmix to mono if necessary
-    let monoChannel: Float32Array;
-    if (buffer.numberOfChannels > 1) {
-        monoChannel = new Float32Array(buffer.length);
-        for (let i = 0; i < buffer.length; i++) {
-            let mixed = 0;
-            for (let j = 0; j < buffer.numberOfChannels; j++) {
-                mixed += buffer.getChannelData(j)[i];
-            }
-            monoChannel[i] = mixed / buffer.numberOfChannels;
-        }
-    } else {
-        monoChannel = buffer.getChannelData(0);
+const safeJsonParse = <T,>(raw: string | null, fallback: T): T => {
+    if (raw === null) return fallback;
+    try {
+        return JSON.parse(raw) as T;
+    } catch {
+        return fallback;
     }
-    
-    const numOfChan = 1; // mono
-    const length = monoChannel.length * numOfChan * 2 + 44;
-    const bufferArray = new ArrayBuffer(length);
-    const view = new DataView(bufferArray);
-    let pos = 0;
-
-    // Helper functions for writing data
-    const setUint16 = (data: number) => {
-        view.setUint16(pos, data, true);
-        pos += 2;
-    };
-    const setUint32 = (data: number) => {
-        view.setUint32(pos, data, true);
-        pos += 4;
-    };
-    const setString = (str: string) => {
-        for(let i = 0; i < str.length; i++) {
-            view.setUint8(pos + i, str.charCodeAt(i));
-        }
-        pos += str.length;
-    }
-    
-    // RIFF header
-    setString('RIFF');
-    setUint32(length - 8);
-    setString('WAVE');
-
-    // fmt chunk
-    setString('fmt ');
-    setUint32(16); // chunk size
-    setUint16(1); // audio format (1 = PCM)
-    setUint16(numOfChan);
-    setUint32(buffer.sampleRate);
-    setUint32(buffer.sampleRate * 2 * numOfChan); // byte rate
-    setUint16(numOfChan * 2); // block align
-    setUint16(16); // bits per sample
-
-    // data chunk
-    setString('data');
-    setUint32(monoChannel.length * 2);
-
-    // Write PCM data
-    for (let i = 0; i < monoChannel.length; i++) {
-        let sample = Math.max(-1, Math.min(1, monoChannel[i])); // clamp
-        view.setInt16(pos, sample < 0 ? sample * 0x8000 : sample * 0x7FFF, true);
-        pos += 2;
-    }
-
-    return new Blob([view], { type: 'audio/wav' });
 };
 
 // Direct in-memory encoder from 16kHz mono Float32Array to WAV Blob (zero AudioContext overhead)
@@ -149,13 +83,6 @@ const float32SamplesToWavBlob = (monoChannel: Float32Array, sampleRate: number =
 
     return new Blob([view], { type: 'audio/wav' });
 };
-
-const processAudioToWav = async (audioBlob: Blob, noiseSuppression: boolean, gain: number): Promise<Blob> => {
-    const audioData = await processAudioForTranscription(audioBlob, { noiseSuppression, gain });
-    return float32SamplesToWavBlob(audioData, 16000);
-};
-
-// --- END OCR ---
 
 
 interface AppMessage {
@@ -223,7 +150,6 @@ const App: React.FC = () => {
     const [huggingFaceApiKey, setHuggingFaceApiKey] = useState('');
     const [offlineModelName, setOfflineModelName] = useState('');
     const [isTwoStepJpCn, setIsTwoStepJpCn] = useState(false);
-    const [customModels, setCustomModels] = useState<CustomOfflineModel[]>([]);
     
     const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
     const [isOnline, setIsOnline] = useState(navigator.onLine);
@@ -329,7 +255,7 @@ const App: React.FC = () => {
     const [isAwaitingAstTranslation, setIsAwaitingAstTranslation] = useState(false);
 
     // OCR State
-    const { status: ocrEngineStatus, error: ocrEngineError, recognize, initializeOcr, unloadOcr } = usePaddleOcr();
+    const { status: ocrEngineStatus, error: ocrEngineError, recognize, initializeOcr } = usePaddleOcr();
     const [selectedOcrModel, setSelectedOcrModel] = useState<keyof typeof OCR_MODELS>('PP_v6_small');
     const [isOcrAutoInitEnabled, setIsOcrAutoInitEnabled] = useState(false);
 
@@ -359,15 +285,31 @@ const App: React.FC = () => {
         setNotification({ message, type });
         notificationTimerRef.current = window.setTimeout(() => {
             setNotification(null);
+            notificationTimerRef.current = null;
         }, 5000);
     }, []);
 
-    const recognitionRef = useRef<SpeechRecognition | null>(null);
-    const astRecognitionRef = useRef<SpeechRecognition | null>(null);
-    const transcribedTextRef = useRef('');
-    const mediaStreamRef = useRef<MediaStream | null>(null);
-    const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-    const audioChunksRef = useRef<Blob[]>([]);
+    useEffect(() => {
+        return () => {
+            if (notificationTimerRef.current) {
+                clearTimeout(notificationTimerRef.current);
+                notificationTimerRef.current = null;
+            }
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+                mediaRecorderRef.current.stop();
+            }
+            if (audioAbortControllerRef.current) {
+                audioAbortControllerRef.current.abort();
+                audioAbortControllerRef.current = null;
+            }
+            if (translationAbortControllerRef.current) {
+                translationAbortControllerRef.current.abort();
+                translationAbortControllerRef.current = null;
+            }
+        };
+    }, []);
+
+    const mediaRecorderRef = useRef<CustomMediaRecorder | null>(null);
     const lastProcessedSampleIndexRef = useRef<number>(0);
     
     // Countdown timer
@@ -376,7 +318,7 @@ const App: React.FC = () => {
     const translationAbortControllerRef = useRef<AbortController | null>(null);
     // Audio abort controller
     const audioAbortControllerRef = useRef<AbortController | null>(null);
-    const onStopRecordingCallbackRef = useRef<((blob: Blob) => void) | null>(null);
+    const onStopRecordingCallbackRef = useRef<((blob: Blob, rawSamples?: Float32Array) => void) | null>(null);
     // Flag to handle reverse translation logic after ASR
     const isReverseTranslateRef = useRef(false);
     const isAsrProcessingRef = useRef(false);
@@ -392,17 +334,21 @@ const App: React.FC = () => {
         const worker = new Worker(new URL('./workers/vad.worker.ts', import.meta.url), {
             type: 'module',
         });
+        worker.onerror = (err) => {
+            console.error('VAD Worker error:', err);
+        };
         vadWorkerRef.current = worker;
         worker.postMessage({ type: 'warmup', payload: { isMobileDevice } });
         return () => {
+            worker.onmessage = null;
+            worker.onerror = null;
             worker.terminate();
             vadWorkerRef.current = null;
         };
     }, []);
 
-    // Gemini 4 Live Service State & Ref
+    // Gemini 4 Live Service Ref
     const liveServiceRef = useRef<GeminiLiveService | null>(null);
-    const [liveStatus, setLiveStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'listening'>('disconnected');
 
     // Refs for streaming text accumulation in Gemini 4 Live Translate
     const accumulatedInputRef = useRef('');
@@ -507,9 +453,6 @@ const App: React.FC = () => {
 
                 setInputText(displayInput);
                 setTranslatedText(displayTranslated);
-            },
-            onStatusChange: (status) => {
-                setLiveStatus(status);
             },
             onSpeakingChange: (isLiveSpeaking) => {
                 setIsSpeaking(isLiveSpeaking);
@@ -1025,8 +968,15 @@ const App: React.FC = () => {
         newWorker.addEventListener('message', (e) => {
             onAsrWorkerMessageRef.current(e);
         });
+        newWorker.onerror = (err) => {
+            console.error('ASR Worker error:', err);
+            setAsrBusy(false);
+            setIsAsrInitializing(false);
+            setIsTranscribing(false);
+            showNotification(`ASR worker error: ${err.message || 'Unknown error'}`, 'error');
+        };
         asrWorkerRef.current = newWorker;
-    }, [asrEngine]);
+    }, [asrEngine, setAsrBusy, showNotification]);
 
     // Effect to manage ASR Worker creation and destruction, ensuring listeners are always up-to-date
     useEffect(() => {
@@ -1077,7 +1027,7 @@ const App: React.FC = () => {
     }, []);
     
     useEffect(() => {
-        // Load settings from localStorage
+        // Load settings from localStorage (ASR settings are already lazily initialized in useState)
         const savedApiKey = localStorage.getItem('api-key');
         if (savedApiKey) setApiKey(savedApiKey);
         
@@ -1096,106 +1046,40 @@ const App: React.FC = () => {
         const savedOfflineModel = localStorage.getItem('offline-model-name');
         if (savedOfflineModel) setOfflineModelName(savedOfflineModel);
 
-        const savedOfflineMode = localStorage.getItem('offline-mode-enabled');
-        if (savedOfflineMode) setIsOfflineModeEnabled(JSON.parse(savedOfflineMode));
-        
-        const savedTwoStep = localStorage.getItem('is-two-step-jp-cn-enabled');
-        if (savedTwoStep) setIsTwoStepJpCn(JSON.parse(savedTwoStep));
-        
-        const savedTtsEnabled = localStorage.getItem('tts-enabled');
-        if (savedTtsEnabled) setIsOfflineTtsEnabled(JSON.parse(savedTtsEnabled));
+        setIsOfflineModeEnabled(safeJsonParse(localStorage.getItem('offline-mode-enabled'), false));
+        setIsTwoStepJpCn(safeJsonParse(localStorage.getItem('is-two-step-jp-cn-enabled'), false));
+        setIsOfflineTtsEnabled(safeJsonParse(localStorage.getItem('tts-enabled'), false));
 
         const savedTtsVoice = localStorage.getItem('tts-voice-uri');
         if (savedTtsVoice) setOfflineTtsVoiceURI(savedTtsVoice);
 
-        const savedTtsRate = localStorage.getItem('tts-rate');
-        if (savedTtsRate) setOfflineTtsRate(JSON.parse(savedTtsRate));
-
-        const savedTtsPitch = localStorage.getItem('tts-pitch');
-        if (savedTtsPitch) setOfflineTtsPitch(JSON.parse(savedTtsPitch));
-
-        const savedMaxTokens = localStorage.getItem('offline-max-tokens');
-        if (savedMaxTokens) setOfflineMaxTokens(JSON.parse(savedMaxTokens));
-
-        const savedTopK = localStorage.getItem('offline-top-k');
-        if (savedTopK) setOfflineTopK(JSON.parse(savedTopK));
-
-        const savedTemp = localStorage.getItem('offline-temperature');
-        if (savedTemp) setOfflineTemperature(JSON.parse(savedTemp));
-        
-        const savedSeed = localStorage.getItem('offline-random-seed');
-        if (savedSeed) setOfflineRandomSeed(JSON.parse(savedSeed));
-
-        const savedAudio = localStorage.getItem('offline-support-audio');
-        if (savedAudio) setOfflineSupportAudio(JSON.parse(savedAudio));
-
-        const savedAudioRealtime = localStorage.getItem('offline-audio-realtime');
-        if (savedAudioRealtime) setOfflineAudioRealtime(JSON.parse(savedAudioRealtime));
-
-        const savedImages = localStorage.getItem('offline-max-num-images');
-        if (savedImages) setOfflineMaxNumImages(JSON.parse(savedImages));
-
-        // ASR Settings
-        const savedAsrEnabled = localStorage.getItem('is-offline-asr-enabled');
-        if (savedAsrEnabled) setIsOfflineAsrEnabled(JSON.parse(savedAsrEnabled));
-
-        const savedRealtimeAsrEnabled = localStorage.getItem('is-realtime-asr-enabled');
-        if (savedRealtimeAsrEnabled) setIsRealtimeAsrEnabled(JSON.parse(savedRealtimeAsrEnabled));
-
-        const savedWebSpeechEnabled = localStorage.getItem('is-web-speech-api-enabled');
-        if (savedWebSpeechEnabled) setIsWebSpeechApiEnabled(JSON.parse(savedWebSpeechEnabled));
-
-        const savedAsrEngine = localStorage.getItem('asr-engine');
-        if (savedAsrEngine) {
-            setAsrEngine(savedAsrEngine as AsrEngineType);
-            if (savedAsrEngine === 'nemotron') {
-                setAsrModelId('nemotron');
-            } else if (savedAsrEngine === 'qwen3') {
-                setAsrModelId('qwen3');
-            } else {
-                const savedAsrModel = localStorage.getItem('asr-model-id');
-                if (savedAsrModel) setAsrModelId(savedAsrModel);
-            }
-        } else {
-            const savedAsrModel = localStorage.getItem('asr-model-id');
-            if (savedAsrModel) setAsrModelId(savedAsrModel);
-        }
-
-        const savedAsrProfile = localStorage.getItem('asr-profile');
-        if (savedAsrProfile) setAsrProfile(savedAsrProfile as NemotronProfile);
-
-        const savedAsrBeamWidth = localStorage.getItem('asr-beam-width');
-        if (savedAsrBeamWidth) setAsrBeamWidth(JSON.parse(savedAsrBeamWidth) as NemotronBeamWidth);
-
-        const savedNoiseCancellation = localStorage.getItem('is-noise-cancellation-enabled');
-        if (savedNoiseCancellation) setIsNoiseCancellationEnabled(JSON.parse(savedNoiseCancellation));
-
-        const savedAudioGain = localStorage.getItem('audio-gain-value');
-        if (savedAudioGain) setAudioGainValue(JSON.parse(savedAudioGain));
-
-        const savedCustomModels = localStorage.getItem('custom-offline-models');
-        if (savedCustomModels) setCustomModels(JSON.parse(savedCustomModels));
+        setOfflineTtsRate(safeJsonParse(localStorage.getItem('tts-rate'), 1));
+        setOfflineTtsPitch(safeJsonParse(localStorage.getItem('tts-pitch'), 1));
+        setOfflineMaxTokens(safeJsonParse(localStorage.getItem('offline-max-tokens'), 2048));
+        setOfflineTopK(safeJsonParse(localStorage.getItem('offline-top-k'), 40));
+        setOfflineTemperature(safeJsonParse(localStorage.getItem('offline-temperature'), 0.3));
+        setOfflineRandomSeed(safeJsonParse(localStorage.getItem('offline-random-seed'), 1));
+        setOfflineSupportAudio(safeJsonParse(localStorage.getItem('offline-support-audio'), false));
+        setOfflineAudioRealtime(safeJsonParse(localStorage.getItem('offline-audio-realtime'), false));
+        setOfflineMaxNumImages(safeJsonParse(localStorage.getItem('offline-max-num-images'), 0));
 
         const savedOcrModel = localStorage.getItem('selected-ocr-model');
         if (savedOcrModel && Object.prototype.hasOwnProperty.call(OCR_MODELS, savedOcrModel)) {
             setSelectedOcrModel(savedOcrModel as keyof typeof OCR_MODELS);
         }
 
-        const savedOcrAutoInit = localStorage.getItem('is-ocr-auto-init-enabled');
-        if (savedOcrAutoInit) setIsOcrAutoInitEnabled(JSON.parse(savedOcrAutoInit));
-
-        try {
-            const savedHistory = localStorage.getItem('translation-history');
-            if (savedHistory) setHistory(JSON.parse(savedHistory));
-        } catch (err: any) {
-            console.error('Failed to load translation history:', err);
-        }
+        setIsOcrAutoInitEnabled(safeJsonParse(localStorage.getItem('is-ocr-auto-init-enabled'), false));
+        setHistory(safeJsonParse<TranslationHistoryItem[]>(localStorage.getItem('translation-history'), []));
     }, []);
 
     useEffect(() => {
+        if (!('speechSynthesis' in window)) return;
         const loadVoices = () => setVoices(window.speechSynthesis.getVoices());
-        window.speechSynthesis.onvoiceschanged = loadVoices;
+        window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
         loadVoices();
+        return () => {
+            window.speechSynthesis.removeEventListener('voiceschanged', loadVoices);
+        };
     }, []);
 
     useEffect(() => {
@@ -1489,186 +1373,212 @@ const App: React.FC = () => {
 
                 const isMobileDevice = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
                 const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
-                if (audioContext.state === 'suspended') {
-                    await audioContext.resume().catch(() => {});
-                }
-                const source = audioContext.createMediaStreamSource(stream);
-                let lastNode: AudioNode = source;
+                const connectedNodes: AudioNode[] = [];
+                let processor: AudioWorkletNode | null = null;
+                let silentGain: GainNode | null = null;
+                let channel: MessageChannel | null = null;
 
-                if (isNoiseCancellationEnabled) {
-                    const filter = audioContext.createBiquadFilter();
-                    filter.type = 'highpass';
-                    filter.frequency.value = 100;
-                    lastNode.connect(filter);
-                    lastNode = filter;
-                }
+                try {
+                    if (audioContext.state === 'suspended') {
+                        await audioContext.resume().catch(() => {});
+                    }
+                    const source = audioContext.createMediaStreamSource(stream);
+                    connectedNodes.push(source);
+                    let lastNode: AudioNode = source;
 
-                if (audioGainValue && audioGainValue !== 1.0) {
-                    const gainNode = audioContext.createGain();
-                    gainNode.gain.value = audioGainValue;
-                    lastNode.connect(gainNode);
-                    lastNode = gainNode;
-                }
+                    if (isNoiseCancellationEnabled) {
+                        const filter = audioContext.createBiquadFilter();
+                        filter.type = 'highpass';
+                        filter.frequency.value = 100;
+                        lastNode.connect(filter);
+                        connectedNodes.push(filter);
+                        lastNode = filter;
+                    }
 
-                // Upgraded Worklet v3: built-in anti-aliased downsampler to 16000Hz + direct MessagePort transfer to vad.worker.ts!
-                // Audio frames bypass the Main Thread completely (AudioWorklet -> MessageChannel -> VAD Web Worker).
-                if (!(globalThis as any).fluidVadWorkletV3Url) {
-                    const workletCode = `
-                    class FluidVadProcessor extends AudioWorkletProcessor {
-                      constructor() {
-                        super();
-                        this._buffer = new Float32Array(512);
-                        this._fill = 0;
-                        this._resamplePos = 0;
-                        this._outPort = null;
-                        this.port.onmessage = (e) => {
-                          if (e.data && e.data.type === 'set-port' && e.ports && e.ports[0]) {
-                            this._outPort = e.ports[0];
+                    if (audioGainValue && audioGainValue !== 1.0) {
+                        const gainNode = audioContext.createGain();
+                        gainNode.gain.value = audioGainValue;
+                        lastNode.connect(gainNode);
+                        connectedNodes.push(gainNode);
+                        lastNode = gainNode;
+                    }
+
+                    // Upgraded Worklet v3: built-in anti-aliased downsampler to 16000Hz + direct MessagePort transfer to vad.worker.ts!
+                    // Audio frames bypass the Main Thread completely (AudioWorklet -> MessageChannel -> VAD Web Worker).
+                    if (!(globalThis as any).fluidVadWorkletV3Url) {
+                        const workletCode = `
+                        class FluidVadProcessor extends AudioWorkletProcessor {
+                          constructor() {
+                            super();
+                            this._buffer = new Float32Array(512);
+                            this._fill = 0;
+                            this._resamplePos = 0;
+                            this._outPort = null;
+                            this.port.onmessage = (e) => {
+                              if (e.data && e.data.type === 'set-port' && e.ports && e.ports[0]) {
+                                this._outPort = e.ports[0];
+                              }
+                            };
                           }
-                        };
-                      }
-                      _emitFrame() {
-                        const frame = this._buffer.slice();
-                        const targetPort = this._outPort || this.port;
-                        targetPort.postMessage(frame.buffer, [frame.buffer]);
-                        this._fill = 0;
-                      }
-                      process(inputs) {
-                        const channel = inputs[0] && inputs[0][0];
-                        if (!channel || channel.length === 0) return true;
-                        const inRate = sampleRate || 16000;
-                        if (inRate === 16000) {
-                          let offset = 0;
-                          while (offset < channel.length) {
-                            const take = Math.min(this._buffer.length - this._fill, channel.length - offset);
-                            this._buffer.set(channel.subarray(offset, offset + take), this._fill);
-                            this._fill += take;
-                            offset += take;
-                            if (this._fill === this._buffer.length) {
-                              this._emitFrame();
-                            }
+                          _emitFrame() {
+                            const frame = this._buffer.slice();
+                            const targetPort = this._outPort || this.port;
+                            targetPort.postMessage(frame.buffer, [frame.buffer]);
+                            this._fill = 0;
                           }
-                        } else {
-                          const ratio = inRate / 16000;
-                          let pos = this._resamplePos;
-                          while (pos < channel.length) {
-                            const idx = Math.floor(pos);
-                            const endIdx = Math.min(channel.length, Math.ceil(pos + ratio));
-                            let sum = 0;
-                            let count = 0;
-                            for (let k = idx; k < endIdx; k++) {
-                              sum += channel[k];
-                              count++;
-                            }
-                            this._buffer[this._fill++] = count > 0 ? (sum / count) : channel[idx];
-                            if (this._fill === this._buffer.length) {
-                              this._emitFrame();
-                            }
-                            pos += ratio;
-                          }
-                          this._resamplePos = pos - channel.length;
-                        }
-                        return true;
-                      }
-                    }
-                    registerProcessor("fluidvad-processor", FluidVadProcessor);
-                    `;
-                    const blob = new Blob([workletCode], { type: 'application/javascript' });
-                    (globalThis as any).fluidVadWorkletV3Url = URL.createObjectURL(blob);
-                }
-
-                await audioContext.audioWorklet.addModule((globalThis as any).fluidVadWorkletV3Url);
-                const processor = new AudioWorkletNode(audioContext, "fluidvad-processor");
-
-                // Trigger interval: aligned to Nemotron block cadence (~448ms desktop / ~576ms mobile), ~512ms mobile / ~384ms desktop for Qwen3/Whisper
-                const streamIntervalFrames = asrEngine === 'nemotron' ? (isMobileDevice ? 18 : 14) : (isMobileDevice ? 16 : 12);
-                const activeCallback = onDataAvailable || onChunkAvailable;
-
-                // Direct zero-main-thread pipe: AudioWorkletNode.port <-> MessageChannel <-> vadWorkerRef
-                const channel = new MessageChannel();
-                processor.port.postMessage({ type: 'set-port' }, [channel.port1]);
-
-                let isStopped = false;
-                const cleanupAudioResources = () => {
-                    try { channel.port1.close(); } catch {}
-                    try { channel.port2.close(); } catch {}
-                    stream.getTracks().forEach(track => track.stop());
-                    processor.disconnect();
-                    silentGain.disconnect();
-                    audioContext.close().catch(() => {});
-                    mediaRecorderRef.current = null;
-                    onStopRecordingCallbackRef.current = null;
-                    setIsRecording(false);
-                    setIsAstRecording(false);
-                };
-
-                const finishWithSamples = (finalSamples: Float32Array) => {
-                    if (isStopped) return;
-                    isStopped = true;
-                    if (mediaRecorderRef.current) {
-                        (mediaRecorderRef.current as any).state = 'inactive';
-                    }
-                    let finalBlob = new Blob([], { type: 'audio/wav' });
-                    if (finalSamples.length > 0 && !preferRawFloat32) {
-                        finalBlob = float32SamplesToWavBlob(finalSamples, 16000);
-                    }
-                    const stopCb = onStopRecordingCallbackRef.current as any;
-                    cleanupAudioResources();
-                    if (stopCb) {
-                        stopCb(finalBlob, finalSamples);
-                    }
-                };
-
-                if (vadWorkerRef.current) {
-                    vadWorkerRef.current.onmessage = (e: MessageEvent) => {
-                        const { type, samples } = e.data || {};
-                        if (type === 'stream-chunk' && activeCallback && !isStopped) {
-                            const chunk = samples instanceof Float32Array ? samples : new Float32Array(samples);
-                            if (preferRawFloat32) {
-                                activeCallback(new Blob([], { type: 'audio/wav' }), chunk);
+                          process(inputs) {
+                            const channel = inputs[0] && inputs[0][0];
+                            if (!channel || channel.length === 0) return true;
+                            const inRate = sampleRate || 16000;
+                            if (inRate === 16000) {
+                              let offset = 0;
+                              while (offset < channel.length) {
+                                const take = Math.min(this._buffer.length - this._fill, channel.length - offset);
+                                this._buffer.set(channel.subarray(offset, offset + take), this._fill);
+                                this._fill += take;
+                                offset += take;
+                                if (this._fill === this._buffer.length) {
+                                  this._emitFrame();
+                                }
+                              }
                             } else {
-                                const blob = float32SamplesToWavBlob(chunk, 16000);
-                                activeCallback(blob, chunk);
+                              const ratio = inRate / 16000;
+                              let pos = this._resamplePos;
+                              while (pos < channel.length) {
+                                const idx = Math.floor(pos);
+                                const endIdx = Math.min(channel.length, Math.ceil(pos + ratio));
+                                let sum = 0;
+                                let count = 0;
+                                for (let k = idx; k < endIdx; k++) {
+                                  sum += channel[k];
+                                  count++;
+                                }
+                                this._buffer[this._fill++] = count > 0 ? (sum / count) : channel[idx];
+                                if (this._fill === this._buffer.length) {
+                                  this._emitFrame();
+                                }
+                                pos += ratio;
+                              }
+                              this._resamplePos = pos - channel.length;
                             }
-                        } else if ((type === 'speech-end' || type === 'stopped') && !isStopped) {
-                            const finalSamples = samples instanceof Float32Array ? samples : new Float32Array(samples || 0);
-                            finishWithSamples(finalSamples);
+                            return true;
+                          }
+                        }
+                        registerProcessor("fluidvad-processor", FluidVadProcessor);
+                        `;
+                        const blob = new Blob([workletCode], { type: 'application/javascript' });
+                        (globalThis as any).fluidVadWorkletV3Url = URL.createObjectURL(blob);
+                    }
+
+                    await audioContext.audioWorklet.addModule((globalThis as any).fluidVadWorkletV3Url);
+                    processor = new AudioWorkletNode(audioContext, "fluidvad-processor");
+                    connectedNodes.push(processor);
+
+                    // Trigger interval: aligned to Nemotron block cadence (~448ms desktop / ~576ms mobile), ~512ms mobile / ~384ms desktop for Qwen3/Whisper
+                    const streamIntervalFrames = asrEngine === 'nemotron' ? (isMobileDevice ? 18 : 14) : (isMobileDevice ? 16 : 12);
+                    const activeCallback = onDataAvailable || onChunkAvailable;
+
+                    // Direct zero-main-thread pipe: AudioWorkletNode.port <-> MessageChannel <-> vadWorkerRef
+                    channel = new MessageChannel();
+                    processor.port.postMessage({ type: 'set-port' }, [channel.port1]);
+
+                    // Connect processor to a silent GainNode (gain = 0) before destination to prevent mic feedback on mobile speakers
+                    silentGain = audioContext.createGain();
+                    silentGain.gain.value = 0;
+                    connectedNodes.push(silentGain);
+                    lastNode.connect(processor);
+                    processor.connect(silentGain);
+                    silentGain.connect(audioContext.destination);
+
+                    let isStopped = false;
+                    const cleanupAudioResources = () => {
+                        if (vadWorkerRef.current) {
+                            vadWorkerRef.current.onmessage = null;
+                        }
+                        try { channel?.port1.close(); } catch {}
+                        try { channel?.port2.close(); } catch {}
+                        stream.getTracks().forEach(track => track.stop());
+                        for (const node of connectedNodes) {
+                            try { node.disconnect(); } catch {}
+                        }
+                        try { processor?.port.close(); } catch {}
+                        audioContext.close().catch(() => {});
+                        mediaRecorderRef.current = null;
+                        onStopRecordingCallbackRef.current = null;
+                        setIsRecording(false);
+                        setIsAstRecording(false);
+                    };
+
+                    const finishWithSamples = (finalSamples: Float32Array) => {
+                        if (isStopped) return;
+                        isStopped = true;
+                        if (mediaRecorderRef.current) {
+                            mediaRecorderRef.current.state = 'inactive';
+                        }
+                        let finalBlob = new Blob([], { type: 'audio/wav' });
+                        if (finalSamples.length > 0 && !preferRawFloat32) {
+                            finalBlob = float32SamplesToWavBlob(finalSamples, 16000);
+                        }
+                        const stopCb = onStopRecordingCallbackRef.current;
+                        cleanupAudioResources();
+                        if (stopCb) {
+                            stopCb(finalBlob, finalSamples);
                         }
                     };
 
-                    vadWorkerRef.current.postMessage(
-                        {
-                            type: 'start',
-                            payload: {
-                                isMobileDevice,
-                                intervalFrames: streamIntervalFrames,
-                                enableStreaming: Boolean(activeCallback)
+                    if (vadWorkerRef.current) {
+                        vadWorkerRef.current.onmessage = (e: MessageEvent) => {
+                            const { type, samples } = e.data || {};
+                            if (type === 'stream-chunk' && activeCallback && !isStopped) {
+                                const chunk = samples instanceof Float32Array ? samples : new Float32Array(samples);
+                                if (preferRawFloat32) {
+                                    activeCallback(new Blob([], { type: 'audio/wav' }), chunk);
+                                } else {
+                                    const blob = float32SamplesToWavBlob(chunk, 16000);
+                                    activeCallback(blob, chunk);
+                                }
+                            } else if ((type === 'speech-end' || type === 'stopped') && !isStopped) {
+                                const finalSamples = samples instanceof Float32Array ? samples : new Float32Array(samples || 0);
+                                finishWithSamples(finalSamples);
+                            }
+                        };
+
+                        vadWorkerRef.current.postMessage(
+                            {
+                                type: 'start',
+                                payload: {
+                                    isMobileDevice,
+                                    intervalFrames: streamIntervalFrames,
+                                    enableStreaming: Boolean(activeCallback)
+                                }
+                            },
+                            [channel.port2]
+                        );
+                    }
+
+                    mediaRecorderRef.current = {
+                        state: 'recording',
+                        stop: () => {
+                            if (isStopped || !mediaRecorderRef.current || mediaRecorderRef.current.state === 'inactive') return;
+                            mediaRecorderRef.current.state = 'inactive';
+                            if (vadWorkerRef.current) {
+                                vadWorkerRef.current.postMessage({ type: 'stop' });
+                            } else {
+                                finishWithSamples(new Float32Array(0));
                             }
                         },
-                        [channel.port2]
-                    );
+                        mimeType: 'audio/wav'
+                    };
+                } catch (setupErr) {
+                    try { channel?.port1.close(); } catch {}
+                    try { channel?.port2.close(); } catch {}
+                    stream.getTracks().forEach(track => track.stop());
+                    for (const node of connectedNodes) {
+                        try { node.disconnect(); } catch {}
+                    }
+                    audioContext.close().catch(() => {});
+                    throw setupErr;
                 }
-
-                // Connect processor to a silent GainNode (gain = 0) before destination to prevent mic feedback on mobile speakers
-                const silentGain = audioContext.createGain();
-                silentGain.gain.value = 0;
-                lastNode.connect(processor);
-                processor.connect(silentGain);
-                silentGain.connect(audioContext.destination);
-
-                mediaRecorderRef.current = {
-                    state: 'recording',
-                    stop: () => {
-                        if (isStopped || !mediaRecorderRef.current || mediaRecorderRef.current.state === 'inactive') return;
-                        mediaRecorderRef.current.state = 'inactive';
-                        if (vadWorkerRef.current) {
-                            vadWorkerRef.current.postMessage({ type: 'stop' });
-                        } else {
-                            finishWithSamples(new Float32Array(0));
-                        }
-                    },
-                    mimeType: 'audio/wav'
-                } as any;
             })
             .catch(err => {
                 showNotification(`Could not start recording: ${err.message}`, 'error');
@@ -2177,7 +2087,6 @@ const App: React.FC = () => {
         } else {
             setIsLoading(true);
             setInputText(t('notifications.processingImage'));
-            setInputText('');
         }
     
         // Await two animation frames AND a short timeout to securely flush the React unmount 
@@ -2550,12 +2459,6 @@ const App: React.FC = () => {
                 setIsAsrInitializing(true);
                 asrWorkerRef.current.postMessage({ type: 'load', payload: { asrProfile: newAsrProfile, asrBeamWidth: newAsrBeamWidth } });
             }
-        } else if (newAsrEngine === 'transformers' && asrWorkerRef.current) {
-            if (newAsrModelId !== asrModelId) {
-                // If transformers model changed, maybe we don't auto-load here, 
-                // because downloading takes time and there is a "Download" button for it.
-                // But wait, the user didn't ask for that. We'll just handle nemotron.
-            }
         }
     };
 
@@ -2835,15 +2738,23 @@ const App: React.FC = () => {
                 onClose={() => {
                     setIsLensModalOpen(false);
                     setIsLensLoading(false);
+                    setLensResult(null);
                 }}
                 onCaptureAgain={() => {
                     setIsLensModalOpen(false);
                     setIsLensLoading(false);
+                    setLensResult(null);
                     setIsCameraOpen(true);
                 }}
                 lensResult={lensResult}
                 isLoading={isLensLoading}
-                onSpeak={(text) => handleSpeak(text)}
+                onSpeak={(text) => {
+                    if (!text || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+                    window.speechSynthesis.cancel();
+                    const utterance = new SpeechSynthesisUtterance(text);
+                    utterance.lang = normalizeWebSpeechLang(targetLang.code);
+                    window.speechSynthesis.speak(utterance);
+                }}
             />
         </div>
     );

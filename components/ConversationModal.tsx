@@ -332,101 +332,143 @@ const ConversationModal: React.FC<ConversationModalProps> = ({
         }
     }, [apiKey, buildBilingualInstruction, onShowNotification, t]);
 
+    const restartTimerRef = useRef<number | null>(null);
+    const clearRestartTimer = useCallback(() => {
+        if (restartTimerRef.current !== null) {
+            clearTimeout(restartTimerRef.current);
+            restartTimerRef.current = null;
+        }
+    }, []);
+
+    // Keep latest callbacks in refs so the GeminiLiveService effect only depends on `isOpen`
+    const handlersRef = useRef({
+        commitActiveTurn,
+        onShowNotification,
+        promoteStagingOrMerge,
+        scheduleCommitTurn,
+        startSession,
+        syncLiveDisplay,
+        t,
+    });
+    useEffect(() => {
+        handlersRef.current = {
+            commitActiveTurn,
+            onShowNotification,
+            promoteStagingOrMerge,
+            scheduleCommitTurn,
+            startSession,
+            syncLiveDisplay,
+            t,
+        };
+    });
+
     useEffect(() => {
         if (!isOpen) return;
 
+        let isUnmounting = false;
         const service = new GeminiLiveService({
             onOpen: () => {
                 hasAttemptedFallbackRef.current = false;
             },
             onClose: () => {
-                commitActiveTurn();
+                if (isUnmounting) return;
+                handlersRef.current.commitActiveTurn();
                 setIsListening(false);
                 setLiveStatus('disconnected');
             },
             onError: (err) => {
+                if (isUnmounting) return;
                 // Automatic fallback to gemini-4-live if gemini-4-live-translate fails
                 if (engineModelRef.current === 'gemini-4-live-translate' && !hasAttemptedFallbackRef.current) {
                     hasAttemptedFallbackRef.current = true;
                     setEngineModel('gemini-4-live');
-                    onShowNotification(t('conversation.fallbackActivated'), 'info');
+                    handlersRef.current.onShowNotification(handlersRef.current.t('conversation.fallbackActivated'), 'info');
                     service.stop();
-                    setTimeout(() => {
-                        startSession('gemini-4-live');
+                    clearRestartTimer();
+                    restartTimerRef.current = window.setTimeout(() => {
+                        restartTimerRef.current = null;
+                        if (!isUnmounting) {
+                            handlersRef.current.startSession('gemini-4-live');
+                        }
                     }, 150);
                     return;
                 }
-                onShowNotification(err, 'error');
+                handlersRef.current.onShowNotification(err, 'error');
                 setIsListening(false);
                 setLiveStatus('disconnected');
             },
             onInputTranscription: (text) => {
+                if (isUnmounting) return;
                 if (isSubTurnStagingRef.current) {
                     stagingInputRef.current = mergeTranscriptChunk(stagingInputRef.current, text);
-                    promoteStagingOrMerge();
+                    handlersRef.current.promoteStagingOrMerge();
                 } else {
                     activeInputRef.current = mergeTranscriptChunk(activeInputRef.current, text);
                 }
-                syncLiveDisplay();
-                scheduleCommitTurn(4500);
+                handlersRef.current.syncLiveDisplay();
+                handlersRef.current.scheduleCommitTurn(4500);
             },
             onOutputTranscription: (text) => {
+                if (isUnmounting) return;
                 hasOutputTranscriptionRef.current = true;
                 if (isSubTurnStagingRef.current) {
                     stagingOutputRef.current = mergeTranscriptChunk(stagingOutputRef.current, text);
-                    promoteStagingOrMerge();
+                    handlersRef.current.promoteStagingOrMerge();
                 } else {
                     activeOutputRef.current = mergeTranscriptChunk(activeOutputRef.current, text);
                 }
-                syncLiveDisplay();
-                scheduleCommitTurn(4500);
+                handlersRef.current.syncLiveDisplay();
+                handlersRef.current.scheduleCommitTurn(4500);
             },
             onText: (text) => {
-                if (hasOutputTranscriptionRef.current || !text) return;
+                if (isUnmounting || hasOutputTranscriptionRef.current || !text) return;
                 if (isSubTurnStagingRef.current) {
                     stagingOutputRef.current = mergeTranscriptChunk(stagingOutputRef.current, text);
-                    promoteStagingOrMerge();
+                    handlersRef.current.promoteStagingOrMerge();
                 } else {
                     activeOutputRef.current = mergeTranscriptChunk(activeOutputRef.current, text);
                 }
-                syncLiveDisplay();
-                scheduleCommitTurn(4500);
+                handlersRef.current.syncLiveDisplay();
+                handlersRef.current.scheduleCommitTurn(4500);
             },
             onTurnComplete: () => {
+                if (isUnmounting) return;
                 // Finalize any pending staging comparison when a sub-turn finishes
                 if (isSubTurnStagingRef.current && (stagingInputRef.current || stagingOutputRef.current)) {
-                    const switched = promoteStagingOrMerge();
+                    const switched = handlersRef.current.promoteStagingOrMerge();
                     if (!switched && (stagingInputRef.current || stagingOutputRef.current)) {
                         activeInputRef.current = mergeTranscriptChunk(activeInputRef.current, stagingInputRef.current);
                         activeOutputRef.current = mergeTranscriptChunk(activeOutputRef.current, stagingOutputRef.current);
                         stagingInputRef.current = '';
                         stagingOutputRef.current = '';
                     }
-                    syncLiveDisplay();
+                    handlersRef.current.syncLiveDisplay();
                 }
                 // Only stage the *next* sub-turn if we actually have content in active
                 if (activeInputRef.current || activeOutputRef.current) {
                     isSubTurnStagingRef.current = true;
-                    scheduleCommitTurn(2800);
+                    handlersRef.current.scheduleCommitTurn(2800);
                 }
             },
             onStatusChange: (status) => {
-                setLiveStatus(status);
+                if (!isUnmounting) setLiveStatus(status);
             },
             onSpeakingChange: (speaking) => {
                 isModelSpeakingRef.current = speaking;
-                setIsModelSpeaking(speaking);
+                if (!isUnmounting) setIsModelSpeaking(speaking);
             }
         });
 
         liveServiceRef.current = service;
 
         return () => {
+            isUnmounting = true;
+            clearRestartTimer();
             clearCommitTimer();
             service.stop();
             liveServiceRef.current = null;
         };
-    }, [isOpen, clearCommitTimer, commitActiveTurn, onShowNotification, promoteStagingOrMerge, scheduleCommitTurn, startSession, syncLiveDisplay, t]);
+    }, [isOpen, clearCommitTimer, clearRestartTimer]);
 
     useEffect(() => {
         if (scrollEndRef.current) {
@@ -470,12 +512,17 @@ const ConversationModal: React.FC<ConversationModalProps> = ({
         setEngineModel(nextModel);
         if (isListening) {
             liveServiceRef.current?.stop();
-            setTimeout(() => startSession(nextModel), 150);
+            clearRestartTimer();
+            restartTimerRef.current = window.setTimeout(() => {
+                restartTimerRef.current = null;
+                startSession(nextModel);
+            }, 150);
         }
     };
 
     const handleClearTurns = () => {
         setTurns([]);
+        setExpandedOriginalIds({});
         activeInputRef.current = '';
         activeOutputRef.current = '';
         stagingInputRef.current = '';
@@ -488,6 +535,7 @@ const ConversationModal: React.FC<ConversationModalProps> = ({
     };
 
     const handleClose = () => {
+        clearRestartTimer();
         liveServiceRef.current?.stop();
         setIsListening(false);
         onClose();
@@ -709,7 +757,7 @@ const ConversationModal: React.FC<ConversationModalProps> = ({
                                         <div className="flex items-center gap-1">
                                             {onSpeakText && turn.translatedText && (
                                                 <button
-                                                    onClick={() => onSpeakText(turn.translatedText, langB.code)}
+                                                    onClick={() => onSpeakText(turn.translatedText, turn.speakerSide === 'A' ? langB.code : langA.code)}
                                                     className="p-1.5 rounded-full hover:bg-gray-100 text-gray-600"
                                                     title={t('conversation.replayAudio')}
                                                 >
@@ -717,7 +765,7 @@ const ConversationModal: React.FC<ConversationModalProps> = ({
                                                 </button>
                                             )}
                                             <button
-                                                onClick={() => navigator.clipboard.writeText(turn.translatedText)}
+                                                onClick={() => navigator.clipboard.writeText(turn.translatedText).catch(() => {})}
                                                 className="p-1.5 rounded-full hover:bg-gray-100 text-gray-600"
                                                 title={t('conversation.copyText')}
                                             >
