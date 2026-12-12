@@ -389,7 +389,16 @@ class DownloadManager {
         let downloaded = 0;
         let total = 0;
         let writable: FileSystemWritableFileStream | null = null;
-        const OPFS_COMMIT_INTERVAL = 8 * 1024 * 1024; // Commit to OPFS every 8MB so page refresh preserves progress
+        const WRITE_BUFFER_SIZE = 4 * 1024 * 1024; // 4MB write batching to minimize OPFS IPC overhead
+        const writeBuffer = new Uint8Array(WRITE_BUFFER_SIZE);
+        let writeBufferOffset = 0;
+
+        const flushWriteBuffer = async () => {
+            if (writable && writeBufferOffset > 0) {
+                await writable.write(writeBuffer.subarray(0, writeBufferOffset));
+                writeBufferOffset = 0;
+            }
+        };
     
         try {
             const root = await this.getOpfsRoot();
@@ -439,12 +448,12 @@ class DownloadManager {
                     downloaded = 0;
                 }
 
+                // Keep a single writable stream open for the whole session (avoids O(N^2) swap-file copy on reopen)
                 writable = await fileHandle.createWritable({ keepExistingData: downloaded > 0 });
                 if (downloaded > 0) {
                     await writable.seek(downloaded);
                 }
 
-                let bytesSinceCommit = 0;
                 let lastOpfsProgressEmit = 0;
                 const reader = response.body.getReader();
                 try {
@@ -458,27 +467,25 @@ class DownloadManager {
                             throw new DOMException('Aborted', 'AbortError');
                         }
 
-                        await writable.write(value);
+                        if (value.length >= WRITE_BUFFER_SIZE) {
+                            await flushWriteBuffer();
+                            await writable.write(value);
+                        } else {
+                            if (writeBufferOffset + value.length > WRITE_BUFFER_SIZE) {
+                                await flushWriteBuffer();
+                            }
+                            writeBuffer.set(value, writeBufferOffset);
+                            writeBufferOffset += value.length;
+                        }
+
                         downloaded += value.length;
-                        bytesSinceCommit += value.length;
                         const now = performance.now();
                         if (now - lastOpfsProgressEmit >= 150 || downloaded >= total) {
                             lastOpfsProgressEmit = now;
                             onProgress({ downloaded, total, percent: (downloaded / total) * 100, status: 'downloading' });
                         }
-
-                        if (bytesSinceCommit >= OPFS_COMMIT_INTERVAL && downloaded < total) {
-                            await writable.close();
-                            writable = null;
-                            bytesSinceCommit = 0;
-                            await db.put(META_STORE, { modelName, total, status: 'downloading', downloaded });
-                            if (controller.signal.aborted) {
-                                throw new DOMException('Aborted', 'AbortError');
-                            }
-                            writable = await fileHandle.createWritable({ keepExistingData: true });
-                            await writable.seek(downloaded);
-                        }
                     }
+                    await flushWriteBuffer();
                 } finally {
                     reader.releaseLock();
                 }
@@ -498,7 +505,8 @@ class DownloadManager {
         } catch (error) {
             if (writable) {
                 try {
-                    // Commit bytes already written before abort/error so resume continues from here
+                    // Flush & commit bytes already downloaded before pause/abort so resume continues from here
+                    await flushWriteBuffer();
                     await writable.close();
                 } catch (closeErr) {
                     console.warn(`[DownloadManager] Failed to close OPFS writable for ${modelName}:`, closeErr);
