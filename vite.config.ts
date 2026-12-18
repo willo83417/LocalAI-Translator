@@ -51,6 +51,7 @@ export default defineConfig(({ mode }) => {
           },
         },
       },
+	base: '/LocalAI-Translator/', // ← 新增這行
 plugins: [
     react(),
     VitePWA({
@@ -59,6 +60,7 @@ plugins: [
       workbox: {
 		maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         globPatterns: ['**/*.{js,css,html,svg,png,ico}'],
+        globIgnores: ['**/assets/wasm/**'],
         // Do NOT add 'wasm' to globPatterns. WASM files are large and should be lazy-loaded
         // and cached by the browser's HTTP cache, not precached by the service worker.
         runtimeCaching: [
@@ -111,6 +113,20 @@ plugins: [
               cacheName: 'ort-wasm-cdn-cache',
               expiration: {
                 maxEntries: 12,
+                maxAgeSeconds: 60 * 60 * 24 * 365 // 365 days
+              },
+              cacheableResponse: {
+                statuses: [0, 200]
+              },
+            }
+          },
+          {
+            urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/npm\/@litert-lm\/core@.*\/wasm\/.*/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'litert-lm-wasm-cdn-cache',
+              expiration: {
+                maxEntries: 8,
                 maxAgeSeconds: 60 * 60 * 24 * 365 // 365 days
               },
               cacheableResponse: {
