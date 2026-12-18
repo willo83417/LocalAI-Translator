@@ -2,6 +2,6 @@ let e=null,t=`mediapipe`,n=null;const r=()=>{e&&(e.onmessage=e=>{let{type:t,payl
 /* @vite-ignore */
 `/LocalAI-Translator/assets/transformers.worker--TnQ8eGb.js`,``+import.meta.url),{type:`module`}):u===`litert-lm`?new Worker(new URL(
 /* @vite-ignore */
-`/LocalAI-Translator/assets/litert-lm.worker-B7leXCg6.js`,``+import.meta.url)):new Worker(new URL(
+`/LocalAI-Translator/assets/litert-lm.worker-DsBIocVk.js`,``+import.meta.url)):new Worker(new URL(
 /* @vite-ignore */
 `/LocalAI-Translator/assets/mediapipe.worker-CDQ-z2eu.js`,``+import.meta.url),{type:`classic`}),t=u,r()),i(s);break;case`unload`:e?(console.log(`Controller: Forwarding unload command to inference worker for graceful shutdown.`),e.postMessage({type:`unload`})):(console.log(`Controller: Unload called but no inference worker exists.`),self.postMessage({type:`unload_done`}));break;case`transcribe`:case`extractText`:case`translate_full`:i(s);break;case`translate`:await a(l);break;case`cancel_translation`:o();break;default:console.warn(`Unknown controller worker message type: ${c}`)}};
