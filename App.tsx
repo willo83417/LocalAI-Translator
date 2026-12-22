@@ -809,6 +809,52 @@ const App: React.FC = () => {
                         }
                     }
                     break;
+                case 'ast_chunk':
+                    if (payload.transcription) {
+                        setInputText(payload.transcription);
+                    }
+                    if (payload.translation) {
+                        setTranslatedText(payload.translation);
+                    }
+                    break;
+                case 'ast_done': {
+                    setAsrBusy(false);
+                    setIsTranscribing(false);
+                    setIsLoading(false);
+                    setIsAwaitingAstTranslation(false);
+                    const transcription = payload.transcription?.trim() || '';
+                    const translation = payload.translation?.trim() || '';
+                    if (transcription && translation) {
+                        setInputText(transcription);
+                        setTranslatedText(translation);
+                        const currentSourceLang = payload.isReverse ? targetLang : sourceLang;
+                        const currentTargetLang = payload.isReverse ? sourceLang : targetLang;
+                        const newHistoryItem: TranslationHistoryItem = {
+                            id: Date.now(),
+                            inputText: transcription,
+                            translatedText: translation,
+                            sourceLang: currentSourceLang,
+                            targetLang: currentTargetLang,
+                        };
+                        setHistory(prevHistory => {
+                            const updatedHistory = [newHistoryItem, ...prevHistory].slice(0, 50);
+                            localStorage.setItem('translation-history', JSON.stringify(updatedHistory));
+                            return updatedHistory;
+                        });
+                        isReverseTranslateRef.current = false;
+                    } else if (transcription) {
+                        setInputText(transcription);
+                        if (payload.isReverse) {
+                            performReverseTranslate(transcription);
+                        } else {
+                            performTranslateRef.current(transcription);
+                        }
+                    } else {
+                        setInputText(t('notifications.transcriptionFailedEmpty'));
+                        isReverseTranslateRef.current = false;
+                    }
+                    break;
+                }
                 case 'transcribe_error':
                     setAsrBusy(false);
                     setIsTranscribing(false);
@@ -1793,10 +1839,17 @@ const App: React.FC = () => {
             } else if (isWebSpeechApiEnabled) { 
                 webSpeech.startRecognition(sourceLang.code);
             } else if (isOfflineModeEnabled && offlineSupportAudio) {
-                // Gemma 3N Audio Path
+                // Gemma-4 LiteRT-LM uses single-pass native AST; Gemma-3N keeps two-step ASR
+                const isGemma4LiteRtModel =
+                    !OFFLINE_MODELS_TS.some(m => m.value === offlineModelName) &&
+                    offlineModelName.toLowerCase().includes('gemma-4');
                 if (isOfflineModelReady) {
                      setInputText(t('notifications.transcribing'));
                      setIsTranscribing(true);
+                     if (isGemma4LiteRtModel) {
+                         setTranslatedText('');
+                         setIsLoading(true);
+                     }
                      handleStartRecording(async (audioBlob, rawSamples) => {
                         const pcmWavBlob = (rawSamples && rawSamples.length > 0)
                             ? float32SamplesToWavBlob(rawSamples, 16000)
@@ -1808,6 +1861,11 @@ const App: React.FC = () => {
                             payload: { 
                                 audioData: pcmWavBlob, 
                                 sourceLang: sourceLang.code === 'auto' ? 'Auto Detect' : sourceLang.code,
+                                ...(isGemma4LiteRtModel ? {
+                                    targetLang: targetLang.code,
+                                    useNativeAst: true,
+                                    isReverse: false,
+                                } : {}),
                                 isStream: false
                             } 
                         });
@@ -1869,7 +1927,7 @@ const App: React.FC = () => {
                 });
             }
         }
-    }, [isRecording, isAstRecording, showNotification, t, sourceLang, targetLang, isOfflineAsrEnabled, isRealtimeAsrEnabled, asrEngine, webSpeech, isNoiseCancellationEnabled, audioGainValue, isWebSpeechApiEnabled, onlineProvider, apiKey, openaiApiUrl, modelName, isOfflineModeEnabled, isLoading, isOfflineModelReady, offlineSupportAudio, offlineAudioRealtime, getOrCreateWorker, i18n, isGeminiLiveModel, liveServiceRef]);
+    }, [isRecording, isAstRecording, showNotification, t, sourceLang, targetLang, isOfflineAsrEnabled, isRealtimeAsrEnabled, asrEngine, webSpeech, isNoiseCancellationEnabled, audioGainValue, isWebSpeechApiEnabled, onlineProvider, apiKey, openaiApiUrl, modelName, isOfflineModeEnabled, offlineModelName, isLoading, isOfflineModelReady, offlineSupportAudio, offlineAudioRealtime, getOrCreateWorker, i18n, isGeminiLiveModel, liveServiceRef]);
 
     const handleToggleAstRecording = useCallback(() => {
         if (isGeminiLiveModel) {
@@ -1988,8 +2046,16 @@ const App: React.FC = () => {
             } else if (isWebSpeechApiEnabled) {
                 webSpeech.startRecognition(targetLang.code);
             } else if (isOfflineModeEnabled && offlineSupportAudio) {
+                 const isGemma4LiteRtModel =
+                     !OFFLINE_MODELS_TS.some(m => m.value === offlineModelName) &&
+                     offlineModelName.toLowerCase().includes('gemma-4');
                  if (isOfflineModelReady) {
-                    setIsAwaitingAstTranslation(true);
+                    if (isGemma4LiteRtModel) {
+                        setIsAwaitingAstTranslation(false);
+                        setIsLoading(true);
+                    } else {
+                        setIsAwaitingAstTranslation(true);
+                    }
                     setInputText(t('notifications.transcribing'));
                     setIsTranscribing(true);
                     handleStartRecording(async (audioBlob, rawSamples) => {
@@ -2003,6 +2069,11 @@ const App: React.FC = () => {
                            payload: { 
                                audioData: pcmWavBlob, 
                                sourceLang: targetLang.code,
+                               ...(isGemma4LiteRtModel ? {
+                                   targetLang: sourceLang.code === 'auto' ? 'zh-TW' : sourceLang.code,
+                                   useNativeAst: true,
+                                   isReverse: true,
+                               } : {}),
                                isStream: false
                            } 
                        });
@@ -2068,7 +2139,7 @@ const App: React.FC = () => {
                 });
             }
         }
-    }, [isAstRecording, isRecording, sourceLang, targetLang, showNotification, t, isOfflineAsrEnabled, isRealtimeAsrEnabled, asrEngine, webSpeech, isNoiseCancellationEnabled, audioGainValue, isWebSpeechApiEnabled, onlineProvider, apiKey, openaiApiUrl, modelName, isOfflineModeEnabled, isLoading, offlineSupportAudio, offlineAudioRealtime, isOfflineModelReady, getOrCreateWorker, performReverseTranslate, i18n, isGeminiLiveModel, liveServiceRef]);
+    }, [isAstRecording, isRecording, sourceLang, targetLang, showNotification, t, isOfflineAsrEnabled, isRealtimeAsrEnabled, asrEngine, webSpeech, isNoiseCancellationEnabled, audioGainValue, isWebSpeechApiEnabled, onlineProvider, apiKey, openaiApiUrl, modelName, isOfflineModeEnabled, offlineModelName, isLoading, offlineSupportAudio, offlineAudioRealtime, isOfflineModelReady, getOrCreateWorker, performReverseTranslate, i18n, isGeminiLiveModel, liveServiceRef]);
 
     const handleImageCaptured = useCallback(async (imageDataUrl: string, enableLens: boolean = true) => {
         //console.log('[App] handleImageCaptured triggered. OCR Status:', ocrEngineStatus, 'enableLens:', enableLens);

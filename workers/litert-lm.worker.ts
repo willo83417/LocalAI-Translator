@@ -556,6 +556,51 @@ const handleTranscribe = async (payload: any) => {
     processTranscribeQueue();
 };
 
+const LANG_CODE_TO_ENGLISH: Record<string, string> = {
+    'en-US': 'English',
+    'zh-TW': 'Traditional Chinese',
+    'zh-HK': 'Traditional Chinese',
+    'zh-Hans': 'Simplified Chinese',
+    'es-ES': 'Spanish',
+    'ja-JP': 'Japanese',
+    'fr-FR': 'French',
+    'de-DE': 'German',
+    'ko-KR': 'Korean',
+    'ru-RU': 'Russian',
+    'it-IT': 'Italian',
+};
+
+const resolveEnglishLanguageName = (lang: string): string => {
+    if (!lang || lang === 'auto' || lang === 'Auto Detect') {
+        return 'Auto Detect';
+    }
+    return LANG_CODE_TO_ENGLISH[lang] ?? lang;
+};
+
+const escapeRegExp = (str: string): string => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const parseAstOutput = (rawText: string, targetName: string): { transcription: string; translation: string } => {
+    const targetPattern = new RegExp(`(?:^|\\r?\\n)\\s*${escapeRegExp(targetName)}\\s*:\\s*`, 'i');
+    const targetMatch = targetPattern.exec(rawText);
+    if (targetMatch) {
+        return {
+            transcription: rawText.slice(0, targetMatch.index).trim(),
+            translation: rawText.slice(targetMatch.index + targetMatch[0].length).trim(),
+        };
+    }
+
+    const fallbackPattern = /(?:^|\r?\n)\s*(?:translation|translated)\s*:\s*/i;
+    const fallbackMatch = fallbackPattern.exec(rawText);
+    if (fallbackMatch) {
+        return {
+            transcription: rawText.slice(0, fallbackMatch.index).trim(),
+            translation: rawText.slice(fallbackMatch.index + fallbackMatch[0].length).trim(),
+        };
+    }
+
+    return { transcription: rawText.trim(), translation: '' };
+};
+
 const executeTranscribe = async (payload: any) => {
     if (!engine) {
         throw new Error('Offline model not initialized.');
@@ -573,23 +618,42 @@ const executeTranscribe = async (payload: any) => {
     currentTaskAbortController = new AbortController();
     const signal = currentTaskAbortController.signal;
 
-    const { audioData, sourceLang, isStream } = payload;
+    const { audioData, sourceLang, targetLang, isStream, useNativeAst, isReverse } = payload;
     if (audioData instanceof Blob && audioData.type && !SUPPORTED_AUDIO_MIME_TYPES.has(audioData.type)) {
         console.warn(`[LiteRT-LM] Unsupported audio MIME type "${audioData.type}". Supported types:`, Array.from(SUPPORTED_AUDIO_MIME_TYPES));
     }
-    const SYSTEM_ASR_PROMPT = `You are an expert audio transcription assistant. Your sole task is to transcribe audio accurately. Output ONLY the transcribed text. Do not provide explanations, notes, or commentary.`;
-    const languageClause = sourceLang === 'Auto Detect' ? 'First, auto-detect the spoken language.' : `The spoken language is ${sourceLang}.`;
-    const promptText = `Transcribe the following audio. ${languageClause} Return only the transcribed text.`;
 
-    const message: Message = {
-        role: 'user',
-        content: [
-            { type: 'text', text: promptText },
-            { type: 'audio', data: audioData }
-        ]
-    };
+    const shouldUseAst = Boolean(useNativeAst && targetLang);
+    const sourceName = resolveEnglishLanguageName(sourceLang);
+    const targetName = targetLang ? resolveEnglishLanguageName(targetLang) : '';
 
-    conversation = await createConversationWithOptions(engine, currentOptions, SYSTEM_ASR_PROMPT);
+    const systemPrompt = shouldUseAst
+        ? `You are an expert automatic speech translation assistant. Follow the exact output format requested by the user without any extra explanations, notes, or commentary.`
+        : `You are an expert audio transcription assistant. Your sole task is to transcribe audio accurately. Output ONLY the transcribed text. Do not provide explanations, notes, or commentary.`;
+
+    const promptText = shouldUseAst
+        ? (sourceName === 'Auto Detect'
+            ? `Detect the spoken language and transcribe the following speech segment, then translate it into ${targetName}. When formatting the answer, first output the transcription in the original spoken language, then one newline, then output the string '${targetName}: ', then the translation in ${targetName}.`
+            : `Transcribe the following speech segment in ${sourceName}, then translate it into ${targetName}. When formatting the answer, first output the transcription in ${sourceName}, then one newline, then output the string '${targetName}: ', then the translation in ${targetName}.`)
+        : `Transcribe the following audio. ${sourceName === 'Auto Detect' ? 'First, auto-detect the spoken language.' : `The spoken language is ${sourceLang}.`} Return only the transcribed text.`;
+
+    const message: Message = shouldUseAst
+        ? {
+              role: 'user',
+              content: [
+                  { type: 'audio', data: audioData },
+                  { type: 'text', text: promptText },
+              ],
+          }
+        : {
+              role: 'user',
+              content: [
+                  { type: 'text', text: promptText },
+                  { type: 'audio', data: audioData },
+              ],
+          };
+
+    conversation = await createConversationWithOptions(engine, currentOptions, systemPrompt);
     if (!conversation) throw new Error('Failed to create LiteRT-LM conversation for audio transcription.');
     const activeConv = conversation;
 
@@ -602,7 +666,32 @@ const executeTranscribe = async (payload: any) => {
         signal.addEventListener('abort', handleAbort, { once: true });
 
         try {
-            if (isStream) {
+            if (shouldUseAst) {
+                let fullText = '';
+                const responseStream = activeConv.sendMessageStream(message);
+                for await (const chunk of responseStream) {
+                    if (signal.aborted) break;
+                    if (chunk.content) {
+                        fullText += extractTextFromContent(chunk.content);
+                        const parsed = parseAstOutput(fullText, targetName);
+                        self.postMessage({ type: 'ast_chunk', payload: parsed });
+                    }
+                    if (chunk.finish_reason) {
+                        handleEndOfTurn(chunk, 'ast');
+                    }
+                }
+                if (!signal.aborted) {
+                    const parsed = parseAstOutput(fullText, targetName);
+                    signal.removeEventListener('abort', handleAbort);
+                    await releaseConversation(activeConv);
+                    if (conversation === activeConv) conversation = null;
+                    self.postMessage({
+                        type: 'ast_done',
+                        payload: { ...parsed, isReverse: Boolean(isReverse) },
+                    });
+                    resolve();
+                }
+            } else if (isStream) {
                 let fullText = "";
                 self.postMessage({ type: 'transcribe_start' });
                 const responseStream = activeConv.sendMessageStream(message);
