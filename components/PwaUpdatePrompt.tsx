@@ -66,7 +66,7 @@ const PwaUpdatePrompt: React.FC = () => {
         <div
             role="status"
             aria-live="polite"
-            className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md bg-slate-900 text-white px-4 py-3 rounded-xl shadow-2xl border border-slate-700 flex items-center justify-between gap-3"
+            className="fixed bottom-[calc(1rem+env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md bg-slate-900 text-white px-4 py-3 rounded-xl shadow-2xl border border-slate-700 flex items-center justify-between gap-3"
         >
             <div className="flex items-center gap-2.5 min-w-0">
                 <RefreshCw className="w-4 h-4 text-blue-400 shrink-0" />

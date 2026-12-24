@@ -140,7 +140,7 @@ plugins: [
         name: "LocalAI-Translator",
         short_name: "LocalAI.Translator",
         description: "A sleek, modern translation application powered by Google's Gemini API. It provides fast and accurate text translations between various languages with a clean, mobile-first user interface.",
-        theme_color: "#3b82f6",
+        theme_color: "#f1f5f9",
         background_color: "#f1f5f9",
         display: "standalone",
         start_url: ".",
