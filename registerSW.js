@@ -1,1 +1,0 @@
-if('serviceWorker' in navigator) {window.addEventListener('load', () => {navigator.serviceWorker.register('/LocalAI-Translator/sw.js', { scope: '/LocalAI-Translator/' })})}
