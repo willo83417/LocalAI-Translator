@@ -9,6 +9,7 @@ import HistoryModal from './components/HistoryModal';
 import ExpandedTextModal from './components/ExpandedTextModal';
 import LensOverlayModal from './components/LensOverlayModal';
 import ConversationModal from './components/ConversationModal';
+import PwaUpdatePrompt from './components/PwaUpdatePrompt';
 import { translateTextStream as translateTextGeminiStream, translateImage as translateImageGemini, translateImageWithLens as translateImageWithLensGemini, transcribeAudioGemini } from './services/geminiService';
 import { translateTextStream as translateTextOpenAIStream, translateImage as translateImageOpenAI, translateImageWithLens as translateImageWithLensOpenAI, transcribeAudioOpenAI } from './services/openaiService';
 import { downloadManager, type DownloadProgress } from './services/downloadManager';
@@ -2698,6 +2699,8 @@ const App: React.FC = () => {
                     {notification.message}
                 </div>
             )}
+
+            <PwaUpdatePrompt />
 
             {isCameraOpen && <CameraView onClose={() => setIsCameraOpen(false)} onImageCaptured={handleImageCaptured} imageFormat={(!isOfflineModeEnabled && onlineProvider === 'openai') ? 'image/jpeg' : 'image/webp'} />}
 

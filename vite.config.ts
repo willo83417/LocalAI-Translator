@@ -51,16 +51,16 @@ export default defineConfig(({ mode }) => {
           },
         },
       },
-	base: '/LocalAI-Translator/', // ← 新增這行
 plugins: [
     react(),
     VitePWA({
-      registerType: 'autoUpdate',
-      injectRegister: 'auto',
+      registerType: 'prompt',
+      injectRegister: null,
       workbox: {
+        cleanupOutdatedCaches: true,
 		maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         globPatterns: ['**/*.{js,css,html,svg,png,ico}'],
-        globIgnores: ['**/assets/wasm/**'],
+        globIgnores: ['**/assets/wasm/**', '**/screenshots/**'],
         // Do NOT add 'wasm' to globPatterns. WASM files are large and should be lazy-loaded
         // and cached by the browser's HTTP cache, not precached by the service worker.
         runtimeCaching: [
